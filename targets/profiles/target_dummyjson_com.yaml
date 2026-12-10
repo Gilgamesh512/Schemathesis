@@ -1,0 +1,9 @@
+target_id: target_dummyjson_com
+name: DummyJSON API
+base_url: https://dummyjson.com
+schema_source: https://dummyjson.com/openapi.json
+auth: {}
+settings:
+  protocol: rest
+  insecure: true
+  allow_remote_schema: true

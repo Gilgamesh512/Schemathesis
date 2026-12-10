@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from collections.abc import Mapping
 import contextvars
 import copy
@@ -30,6 +31,8 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, quote_plus, urlparse
@@ -857,20 +860,37 @@ def _collect_object_schema_shape(
 
     raw_type = resolved.get("type")
     if isinstance(raw_type, list):
-        types_lower = [str(t).strip().lower() for t in raw_type]
+        types_lower = [str(t).strip().lower() for t in raw_type if str(t).strip()]
         is_object_type = "object" in types_lower
+        has_explicit_type = bool(types_lower)
     else:
-        is_object_type = str(raw_type or "").strip().lower() == "object"
+        type_str = str(raw_type or "").strip().lower()
+        is_object_type = type_str == "object"
+        has_explicit_type = bool(type_str)
+
+    if has_explicit_type and not is_object_type:
+        return None, set()
 
     props = resolved.get("properties")
     req_raw = resolved.get("required")
     required_keys = {str(k) for k in req_raw} if isinstance(req_raw, list) else set()
 
-    merged_props: dict[str, dict[str, Any]] = {}
-    has_object = is_object_type or isinstance(props, dict)
+    merged_props: dict[str, Any] = {}
+    enum_vals = resolved.get("enum")
+    has_dict_enum = isinstance(enum_vals, list) and any(isinstance(v, dict) for v in enum_vals)
+    has_obj_keywords = (
+        isinstance(props, dict)
+        or isinstance(req_raw, list)
+        or has_dict_enum
+        or any(
+            k in resolved
+            for k in ("minProperties", "maxProperties", "additionalProperties", "propertyNames")
+        )
+    )
+    has_object = is_object_type or has_obj_keywords
     if isinstance(props, dict):
         for k, v in props.items():
-            if isinstance(v, dict):
+            if isinstance(v, (dict, bool)):
                 merged_props[str(k)] = v
 
     all_of = resolved.get("allOf")
@@ -895,71 +915,895 @@ def _collect_object_schema_shape(
     return merged_props, required_keys
 
 
+_MAX_PATTERN_LEN = 512
+_MAX_PATTERN_OUTPUT_LEN = 256
+_MAX_PATTERN_CANDIDATE_INPUT_LEN = 256
+_MAX_PATTERN_NODES = 128
+_MAX_PATTERN_DEPTH = 8
+_MAX_PATTERN_CANDIDATES = 24
+_MAX_VARIABLE_REPEATS = 4
+_SAFE_REGEX_ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-."
+_DIGIT_CHARS = "0123456789"
+_WORD_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+_SAFE_ESCAPED_LITERALS = frozenset(".^$*+?()[]{}|\\/-_:@,;=!~ ")
+
+
+def _matches_supported_format(value: str, fmt: str) -> bool:
+    """Validate *value* against supported OpenAPI string formats."""
+    if not fmt:
+        return True
+    if fmt == "binary":
+        return False
+    if fmt == "byte":
+        if len(value) % 4 != 0:
+            return False
+        try:
+            base64.b64decode(value.encode("ascii"), validate=True)
+            return True
+        except Exception:
+            return False
+    if fmt == "uuid":
+        return bool(
+            re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                value,
+            )
+        )
+    if fmt == "email":
+        return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+    if fmt in ("uri", "url"):
+        parsed = urlparse(value)
+        return bool(parsed.scheme in ("http", "https") and parsed.netloc) and not any(
+            ch.isspace() for ch in value
+        )
+    if fmt == "date":
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return False
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+            return True
+        except ValueError:
+            return False
+    if fmt in ("date-time", "datetime"):
+        if not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})",
+            value,
+        ):
+            return False
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+            return True
+        except ValueError:
+            return False
+    return True
+
+
+def _is_valid_string_candidate(
+    cand: Any,
+    *,
+    min_len: int,
+    max_len: Optional[int],
+    compiled_pattern: Optional[re.Pattern[str]],
+    fmt: str,
+    sensitive: bool,
+) -> bool:
+    if not isinstance(cand, str):
+        return False
+    if len(cand) < min_len:
+        return False
+    if max_len is not None and len(cand) > max_len:
+        return False
+    if sensitive and _is_privileged_string_value(cand):
+        return False
+    if fmt and not _matches_supported_format(cand, fmt):
+        return False
+    if compiled_pattern is not None:
+        if len(cand) > _MAX_PATTERN_CANDIDATE_INPUT_LEN:
+            return False
+        if compiled_pattern.search(cand) is None:
+            return False
+    return True
+
+
+def _parse_regex_pattern(pattern: str) -> Optional[tuple[Any, ...]]:
+    """Parse a bounded, common subset of regex constructs into a deterministic AST."""
+    n = len(pattern)
+    if n > 512:
+        return None
+    node_count = [0]
+
+    def _bump() -> bool:
+        node_count[0] += 1
+        return node_count[0] <= _MAX_PATTERN_NODES
+
+    def _escape_charset(ch: str) -> Optional[str]:
+        if ch == "d":
+            return _DIGIT_CHARS
+        if ch == "w":
+            return _WORD_CHARS
+        if ch == "s":
+            return " "
+        if ch == "D":
+            return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-"
+        if ch == "W":
+            return "_-"
+        if ch == "S":
+            return _SAFE_REGEX_ASCII
+        return None
+
+    def _parse_char_class(pos: int) -> Optional[tuple[tuple[Any, ...], int]]:
+        pos += 1  # skip '['
+        if pos >= n:
+            return None
+        negated = False
+        if pattern[pos] == "^":
+            negated = True
+            pos += 1
+        items: list[str] = []
+        first = True
+        while pos < n:
+            ch = pattern[pos]
+            if ch == "]" and not first:
+                pos += 1
+                if not _bump():
+                    return None
+                if negated:
+                    excluded = set("".join(items))
+                    pool = "".join(c for c in _SAFE_REGEX_ASCII if c not in excluded)
+                else:
+                    seen_chars: set[str] = set()
+                    deduped: list[str] = []
+                    for block in items:
+                        for c in block:
+                            if c not in seen_chars and c not in "\r\n":
+                                seen_chars.add(c)
+                                deduped.append(c)
+                    pool = "".join(deduped)
+                if not pool:
+                    return None
+                return ("charset", pool), pos
+            first = False
+
+            atom_char: Optional[str] = None
+            if ch == "\\":
+                pos += 1
+                if pos >= n:
+                    return None
+                esc = pattern[pos]
+                cs = _escape_charset(esc)
+                if cs is not None:
+                    items.append(cs)
+                    pos += 1
+                    continue
+                if esc in _SAFE_ESCAPED_LITERALS:
+                    atom_char = esc
+                    pos += 1
+                else:
+                    return None
+            else:
+                atom_char = ch
+                pos += 1
+
+            # Check for character range a-z
+            if (
+                atom_char is not None
+                and pos + 1 < n
+                and pattern[pos] == "-"
+                and pattern[pos + 1] != "]"
+            ):
+                pos += 1  # skip '-'
+                end_ch = pattern[pos]
+                if end_ch == "\\":
+                    pos += 1
+                    if pos >= n or pattern[pos] not in _SAFE_ESCAPED_LITERALS:
+                        return None
+                    end_ch = pattern[pos]
+                pos += 1
+                lo, hi = ord(atom_char), ord(end_ch)
+                if lo > hi or (hi - lo) > 256:
+                    return None
+                items.append("".join(chr(code) for code in range(lo, hi + 1)))
+            elif atom_char is not None:
+                items.append(atom_char)
+
+        return None
+
+    def _parse_quantifier(pos: int) -> Optional[tuple[Optional[tuple[int, Optional[int]]], int]]:
+        if pos >= n:
+            return None, pos
+        ch = pattern[pos]
+        if ch == "?":
+            pos += 1
+            if pos < n and pattern[pos] == "?":
+                pos += 1
+            return (0, 1), pos
+        if ch == "*":
+            pos += 1
+            if pos < n and pattern[pos] == "?":
+                pos += 1
+            return (0, None), pos
+        if ch == "+":
+            pos += 1
+            if pos < n and pattern[pos] == "?":
+                pos += 1
+            return (1, None), pos
+        if ch == "{":
+            m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[pos:])
+            if m:
+                min_rep = int(m.group(1))
+                if min_rep > _MAX_PATTERN_OUTPUT_LEN:
+                    return (0, 0), -1  # signal unsupported/excessive bound
+                raw_max = m.group(2)
+                if raw_max is None:
+                    max_rep: Optional[int] = min_rep
+                elif raw_max == "":
+                    max_rep = None
+                else:
+                    max_rep = int(raw_max)
+                    if max_rep < min_rep:
+                        return (0, 0), -1
+                    if max_rep > _MAX_PATTERN_OUTPUT_LEN:
+                        max_rep = _MAX_PATTERN_OUTPUT_LEN
+                pos += m.end()
+                if pos < n and pattern[pos] == "?":
+                    pos += 1
+                return (min_rep, max_rep), pos
+        return None, pos
+
+    def _parse_alt(pos: int, depth: int) -> Optional[tuple[tuple[Any, ...], int]]:
+        if depth > _MAX_PATTERN_DEPTH:
+            return None
+        branches: list[tuple[Any, ...]] = []
+        while True:
+            seq_res = _parse_seq(pos, depth)
+            if seq_res is None:
+                return None
+            branch, pos = seq_res
+            branches.append(branch)
+            if pos < n and pattern[pos] == "|":
+                pos += 1
+                continue
+            break
+        if len(branches) == 1:
+            return branches[0], pos
+        if not _bump():
+            return None
+        return ("alt", tuple(branches)), pos
+
+    def _parse_seq(pos: int, depth: int) -> Optional[tuple[tuple[Any, ...], int]]:
+        items: list[tuple[Any, ...]] = []
+        while pos < n:
+            ch = pattern[pos]
+            if ch in (")", "|"):
+                break
+            if ch in ("*", "+", "?"):
+                return None
+
+            repeatable = True
+            atom: Optional[tuple[Any, ...]] = None
+            if ch == "^":
+                atom = ("anchor", "^")
+                repeatable = False
+                pos += 1
+            elif ch == "$":
+                atom = ("anchor", "$")
+                repeatable = False
+                pos += 1
+            elif ch == ".":
+                atom = ("charset", _SAFE_REGEX_ASCII)
+                pos += 1
+            elif ch == "[":
+                cc_res = _parse_char_class(pos)
+                if cc_res is None:
+                    return None
+                atom, pos = cc_res
+            elif ch == "(":
+                if pattern.startswith("(?:", pos):
+                    pos += 3
+                elif pattern.startswith("(?", pos):
+                    return None
+                else:
+                    pos += 1
+                inner = _parse_alt(pos, depth + 1)
+                if inner is None:
+                    return None
+                atom, pos = inner
+                if pos >= n or pattern[pos] != ")":
+                    return None
+                pos += 1
+            elif ch == "\\":
+                pos += 1
+                if pos >= n:
+                    return None
+                esc = pattern[pos]
+                if esc == "A":
+                    atom = ("anchor", "^")
+                    repeatable = False
+                    pos += 1
+                elif esc == "Z":
+                    atom = ("anchor", "$")
+                    repeatable = False
+                    pos += 1
+                else:
+                    cs = _escape_charset(esc)
+                    if cs is not None:
+                        atom = ("charset", cs)
+                        pos += 1
+                    elif esc in _SAFE_ESCAPED_LITERALS:
+                        atom = ("lit", esc)
+                        pos += 1
+                    else:
+                        return None
+            else:
+                atom = ("lit", ch)
+                pos += 1
+
+            if not _bump() or atom is None:
+                return None
+
+            quant, q_pos = _parse_quantifier(pos)
+            if q_pos == -1:
+                return None
+            if quant is not None:
+                if not repeatable:
+                    return None
+                min_rep, max_rep = quant
+                pos = q_pos
+                if pos < n and pattern[pos] in ("*", "+", "?") or (
+                    pos < n and pattern[pos] == "{" and re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[pos:])
+                ):
+                    return None
+                if not _bump():
+                    return None
+                atom = ("repeat", atom, min_rep, max_rep)
+
+            items.append(atom)
+
+        if not _bump():
+            return None
+        return ("seq", tuple(items)), pos
+
+    parsed = _parse_alt(0, 0)
+    if parsed is None:
+        return None
+    ast, end_pos = parsed
+    if end_pos != n:
+        return None
+    return ast
+
+
+def _emit_ast_candidates(
+    ast: tuple[Any, ...],
+    *,
+    extra_budget: int,
+    max_candidates: int = _MAX_PATTERN_CANDIDATES,
+) -> list[str]:
+    """Deterministically materialize bounded strings from a parsed regex AST."""
+
+    def _emit_node(node: tuple[Any, ...], budget: int) -> list[tuple[list[tuple[str, str]], int]]:
+        kind = node[0]
+        if kind == "lit":
+            return [([("ch", node[1])], budget)]
+        if kind == "charset":
+            return [([("ch", node[1][0])], budget)]
+        if kind == "anchor":
+            return [([("anchor", node[1])], budget)]
+        if kind == "alt":
+            out: list[tuple[list[tuple[str, str]], int]] = []
+            for branch in node[1]:
+                out.extend(_emit_node(branch, budget))
+                if len(out) >= max_candidates:
+                    break
+            return out[:max_candidates]
+        if kind == "seq":
+            states: list[tuple[list[tuple[str, str]], int]] = [([], budget)]
+            for item in node[1]:
+                next_states: list[tuple[list[tuple[str, str]], int]] = []
+                for prefix_tokens, rem_budget in states:
+                    for sub_tokens, after_budget in _emit_node(item, rem_budget):
+                        combined = prefix_tokens + sub_tokens
+                        if sum(1 for tk, _ in combined if tk == "ch") <= _MAX_PATTERN_OUTPUT_LEN:
+                            next_states.append((combined, after_budget))
+                        if len(next_states) >= max_candidates:
+                            break
+                    if len(next_states) >= max_candidates:
+                        break
+                states = next_states
+                if not states:
+                    return []
+            return states
+        if kind == "repeat":
+            child, min_rep, max_rep = node[1], node[2], node[3]
+            base_choices = _emit_node(child, 0)
+            if not base_choices:
+                return []
+            results: list[tuple[list[tuple[str, str]], int]] = []
+            for unit_tokens, _ in base_choices[:4]:
+                tokens: list[tuple[str, str]] = []
+                for _ in range(min_rep):
+                    tokens.extend(unit_tokens)
+                    if sum(1 for tk, _ in tokens if tk == "ch") > _MAX_PATTERN_OUTPUT_LEN:
+                        return []
+                count = min_rep
+                rem = budget
+                unit_len = sum(1 for tk, _ in unit_tokens if tk == "ch")
+                while (
+                    rem > 0
+                    and unit_len > 0
+                    and (max_rep is None or count < max_rep)
+                    and sum(1 for tk, _ in tokens if tk == "ch") + unit_len <= _MAX_PATTERN_OUTPUT_LEN
+                ):
+                    tokens.extend(unit_tokens)
+                    count += 1
+                    rem -= unit_len
+                results.append((tokens, rem))
+                if len(results) >= max_candidates:
+                    break
+            return results
+        return []
+
+    raw_states = _emit_node(ast, max(0, extra_budget))
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for tokens, _ in raw_states:
+        seen_char = False
+        seen_end = False
+        valid_anchors = True
+        chars: list[str] = []
+        for tk, val in tokens:
+            if tk == "anchor":
+                if val == "^":
+                    if seen_char or seen_end:
+                        valid_anchors = False
+                        break
+                else:
+                    seen_end = True
+            else:
+                if seen_end:
+                    valid_anchors = False
+                    break
+                seen_char = True
+                chars.append(val)
+        if not valid_anchors:
+            continue
+        text = "".join(chars)
+        if text not in seen:
+            seen.add(text)
+            candidates.append(text)
+    return candidates
+
+
+def _is_safe_regex_ast(ast: tuple[Any, ...]) -> bool:
+    """Conservatively reject regex ASTs that can trigger catastrophic backtracking."""
+    var_repeat_count = [0]
+
+    def _contains_alt(node: tuple[Any, ...]) -> bool:
+        kind = node[0]
+        if kind == "alt":
+            return True
+        if kind == "seq":
+            return any(_contains_alt(item) for item in node[1])
+        if kind == "repeat":
+            return _contains_alt(node[1])
+        return False
+
+    def _node_charset(node: tuple[Any, ...]) -> Optional[set[str]]:
+        kind = node[0]
+        if kind == "lit":
+            return {node[1]}
+        if kind == "charset":
+            return set(node[1])
+        if kind == "anchor":
+            return set()
+        if kind == "repeat":
+            return _node_charset(node[1])
+        if kind == "seq":
+            merged: set[str] = set()
+            for item in node[1]:
+                sub = _node_charset(item)
+                if sub is None:
+                    return None
+                merged.update(sub)
+            return merged
+        if kind == "alt":
+            merged = set()
+            for branch in node[1]:
+                sub = _node_charset(branch)
+                if sub is None:
+                    return None
+                merged.update(sub)
+            return merged
+        return None
+
+    def _walk(node: tuple[Any, ...], inside_repeat: bool) -> bool:
+        kind = node[0]
+        if kind in ("lit", "charset", "anchor"):
+            return True
+        if kind == "alt":
+            return all(_walk(branch, inside_repeat) for branch in node[1])
+        if kind == "repeat":
+            child, min_rep, max_rep = node[1], node[2], node[3]
+            if inside_repeat:
+                return False
+            is_variable = max_rep is None or min_rep != max_rep
+            if is_variable:
+                var_repeat_count[0] += 1
+                if var_repeat_count[0] > _MAX_VARIABLE_REPEATS:
+                    return False
+                if _contains_alt(child):
+                    return False
+            return _walk(child, True)
+        if kind == "seq":
+            prev_var_charset: Optional[set[str]] = None
+            for item in node[1]:
+                if not _walk(item, inside_repeat):
+                    return False
+                if inside_repeat:
+                    continue
+                if item[0] == "anchor":
+                    continue
+                if item[0] == "repeat":
+                    _, min_rep, max_rep = item[1], item[2], item[3]
+                    is_variable = max_rep is None or min_rep != max_rep
+                    cs = _node_charset(item)
+                    if is_variable:
+                        if prev_var_charset is not None:
+                            if cs is None or (prev_var_charset & cs):
+                                return False
+                        prev_var_charset = cs
+                    elif prev_var_charset is not None and min_rep >= 1:
+                        if cs and not (prev_var_charset & cs):
+                            prev_var_charset = None
+                        elif cs is None or (prev_var_charset & cs):
+                            pass
+                elif item[0] in ("lit", "charset"):
+                    cs = _node_charset(item)
+                    if prev_var_charset is not None and cs and not (prev_var_charset & cs):
+                        prev_var_charset = None
+                else:
+                    # Group / alt in sequence without repeat: conservatively keep prev_var_charset
+                    pass
+            return True
+        return False
+
+    return _walk(ast, False)
+
+
+def _ast_has_end_anchor(ast: tuple[Any, ...]) -> bool:
+    """Return True when every branch of *ast* ends with an end anchor ($ / \\Z)."""
+    kind = ast[0]
+    if kind == "anchor":
+        return ast[1] == "$"
+    if kind == "alt":
+        return bool(ast[1]) and all(_ast_has_end_anchor(b) for b in ast[1])
+    if kind == "seq":
+        items = ast[1]
+        return bool(items) and _ast_has_end_anchor(items[-1])
+    return False
+
+
+def _synthesize_pattern_sample(
+    ast: tuple[Any, ...],
+    compiled_pattern: re.Pattern[str],
+    *,
+    has_end_anchor: bool,
+    min_len: int,
+    max_len: Optional[int],
+    fmt: str,
+    sensitive: bool,
+) -> Any:
+    """Synthesize a deterministic string satisfying *compiled_pattern* and length/format/safety bounds."""
+    if min_len > _MAX_PATTERN_OUTPUT_LEN or min_len > _MAX_PATTERN_CANDIDATE_INPUT_LEN:
+        return _BODY_GEN_FAILED
+
+    base_candidates = _emit_ast_candidates(ast, extra_budget=0)
+    extra_budgets: list[int] = [0]
+    if min_len > 0:
+        for base in base_candidates[:4]:
+            if len(base) < min_len:
+                delta = min_len - len(base)
+                if delta not in extra_budgets:
+                    extra_budgets.append(delta)
+        if min_len not in extra_budgets:
+            extra_budgets.append(min_len)
+
+    tried: set[str] = set()
+    for budget in extra_budgets[:6]:
+        for cand in _emit_ast_candidates(ast, extra_budget=budget):
+            if cand not in tried:
+                tried.add(cand)
+                if _is_valid_string_candidate(
+                    cand,
+                    min_len=min_len,
+                    max_len=max_len,
+                    compiled_pattern=compiled_pattern,
+                    fmt=fmt,
+                    sensitive=sensitive,
+                ):
+                    return cand
+            if (
+                not has_end_anchor
+                and len(cand) < min_len
+                and (max_len is None or min_len <= max_len)
+            ):
+                padded = cand + ("x" * (min_len - len(cand)))
+                if padded not in tried:
+                    tried.add(padded)
+                    if _is_valid_string_candidate(
+                        padded,
+                        min_len=min_len,
+                        max_len=max_len,
+                        compiled_pattern=compiled_pattern,
+                        fmt=fmt,
+                        sensitive=sensitive,
+                    ):
+                        return padded
+            if len(tried) >= _MAX_PATTERN_CANDIDATES * 2:
+                break
+        if len(tried) >= _MAX_PATTERN_CANDIDATES * 2:
+            break
+
+    return _BODY_GEN_FAILED
+
+
 def _synthesize_string_value(
     schema: dict[str, Any],
     *,
     field_name: str,
     sensitive: bool,
 ) -> Any:
-    enum_vals = schema.get("enum")
-    if isinstance(enum_vals, list) and enum_vals:
-        str_enums = [v for v in enum_vals if isinstance(v, str)]
-        if not str_enums:
+    raw_min_len = schema.get("minLength")
+    raw_max_len = schema.get("maxLength")
+    if raw_min_len is not None:
+        if isinstance(raw_min_len, bool) or not isinstance(raw_min_len, int) or raw_min_len < 0:
             return _BODY_GEN_FAILED
-        if sensitive:
-            non_priv = [v for v in str_enums if not _is_privileged_string_value(v)]
-            if not non_priv:
-                return _BODY_GEN_FAILED
-            for preferred in _SAFE_STRING_CHOICES:
-                for cand in non_priv:
-                    if cand.strip().lower() == preferred:
-                        return cand
-            return non_priv[0]
-        return str_enums[0]
+        min_len = raw_min_len
+    else:
+        min_len = 0
 
-    fmt = str(schema.get("format") or "").strip().lower()
-    min_len = schema.get("minLength") if isinstance(schema.get("minLength"), int) else 0
-    max_len = schema.get("maxLength") if isinstance(schema.get("maxLength"), int) else None
+    if raw_max_len is not None:
+        if isinstance(raw_max_len, bool) or not isinstance(raw_max_len, int) or raw_max_len < 0:
+            return _BODY_GEN_FAILED
+        max_len: Optional[int] = raw_max_len
+    else:
+        max_len = None
+
     if max_len is not None and min_len > max_len:
         return _BODY_GEN_FAILED
 
-    if not fmt:
-        for cand_key in ("default", "example"):
-            cand = schema.get(cand_key)
-            if isinstance(cand, str):
-                if sensitive and _is_privileged_string_value(cand):
-                    continue
-                if len(cand) >= min_len and (max_len is None or len(cand) <= max_len):
-                    return cand
-
+    fmt = str(schema.get("format") or "").strip().lower()
     if fmt == "binary":
         return _BODY_GEN_FAILED
-    if fmt == "byte":
-        base = "dGVzdA=="
-    elif fmt == "uuid":
-        base = "11111111-1111-1111-1111-111111111111"
-    elif fmt == "email":
-        base = "user@example.com"
-    elif fmt in ("uri", "url"):
-        base = "https://example.com"
-    elif fmt in ("date-time", "datetime"):
-        base = "2026-01-01T00:00:00Z"
-    elif fmt == "date":
-        base = "2026-01-01"
-    elif sensitive:
-        base = "user"
-    else:
-        base = "sample_text"
 
-    if len(base) < min_len:
-        if fmt in ("uuid", "email", "uri", "url", "date-time", "datetime", "date"):
+    raw_pattern = schema.get("pattern")
+    pattern_ast: Optional[tuple[Any, ...]] = None
+    compiled_pattern: Optional[re.Pattern[str]] = None
+    has_end_anchor = False
+    if raw_pattern is not None:
+        if not isinstance(raw_pattern, str) or len(raw_pattern) > _MAX_PATTERN_LEN:
             return _BODY_GEN_FAILED
+        pattern_ast = _parse_regex_pattern(raw_pattern)
+        if pattern_ast is None or not _is_safe_regex_ast(pattern_ast):
+            return _BODY_GEN_FAILED
+        has_end_anchor = _ast_has_end_anchor(pattern_ast)
+        try:
+            compiled_pattern = re.compile(raw_pattern)
+        except re.error:
+            return _BODY_GEN_FAILED
+
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        valid_enums = [
+            v
+            for v in enum_vals
+            if _is_valid_string_candidate(
+                v,
+                min_len=min_len,
+                max_len=max_len,
+                compiled_pattern=compiled_pattern,
+                fmt=fmt,
+                sensitive=sensitive,
+            )
+        ]
+        if not valid_enums:
+            return _BODY_GEN_FAILED
+        if sensitive:
+            for preferred in _SAFE_STRING_CHOICES:
+                for cand in valid_enums:
+                    if cand.strip().lower() == preferred:
+                        return cand
+        return valid_enums[0]
+
+    for cand_key in ("default", "example"):
+        cand = schema.get(cand_key)
+        if _is_valid_string_candidate(
+            cand,
+            min_len=min_len,
+            max_len=max_len,
+            compiled_pattern=compiled_pattern,
+            fmt=fmt,
+            sensitive=sensitive,
+        ):
+            return cand
+
+    format_samples = {
+        "byte": "dGVzdA==",
+        "uuid": "11111111-1111-1111-1111-111111111111",
+        "email": "user@example.com",
+        "uri": "https://example.com",
+        "url": "https://example.com",
+        "date-time": "2026-01-01T00:00:00Z",
+        "datetime": "2026-01-01T00:00:00Z",
+        "date": "2026-01-01",
+    }
+    if fmt in format_samples:
+        sample = format_samples[fmt]
+        if _is_valid_string_candidate(
+            sample,
+            min_len=min_len,
+            max_len=max_len,
+            compiled_pattern=compiled_pattern,
+            fmt=fmt,
+            sensitive=sensitive,
+        ):
+            return sample
+        if compiled_pattern is not None and pattern_ast is not None:
+            return _synthesize_pattern_sample(
+                pattern_ast,
+                compiled_pattern,
+                has_end_anchor=has_end_anchor,
+                min_len=min_len,
+                max_len=max_len,
+                fmt=fmt,
+                sensitive=sensitive,
+            )
+        return _BODY_GEN_FAILED
+
+    if compiled_pattern is not None and pattern_ast is not None:
+        return _synthesize_pattern_sample(
+            pattern_ast,
+            compiled_pattern,
+            has_end_anchor=has_end_anchor,
+            min_len=min_len,
+            max_len=max_len,
+            fmt=fmt,
+            sensitive=sensitive,
+        )
+
+    base = "user" if sensitive else "sample_text"
+    if len(base) < min_len:
         base = base + ("x" * (min_len - len(base)))
     if max_len is not None and len(base) > max_len:
-        if fmt in ("uuid", "email", "uri", "url", "date-time", "datetime", "date"):
-            return _BODY_GEN_FAILED
         base = base[:max_len]
-    return base
+
+    if _is_valid_string_candidate(
+        base,
+        min_len=min_len,
+        max_len=max_len,
+        compiled_pattern=compiled_pattern,
+        fmt=fmt,
+        sensitive=sensitive,
+    ):
+        return base
+    return _BODY_GEN_FAILED
+
+
+def _detect_numeric_dialect(
+    schema: dict[str, Any],
+    root_doc: Optional[dict[str, Any]] = None,
+) -> str:
+    """Detect whether numeric exclusive bounds follow Draft-4 (OAS 3.0/SW2) or Draft-2020-12 (OAS 3.1)."""
+    schema_uri = str(schema.get("$schema") or "").strip().lower()
+    if schema_uri:
+        if "draft-04" in schema_uri or "draft-03" in schema_uri:
+            return "draft4"
+        if any(tag in schema_uri for tag in ("draft-06", "draft-07", "2019-09", "2020-12")):
+            return "draft2020"
+
+    if isinstance(root_doc, dict):
+        if root_doc.get("swagger") is not None:
+            return "draft4"
+        oa_ver = str(root_doc.get("openapi") or "").strip()
+        if oa_ver.startswith("3.0"):
+            return "draft4"
+        if oa_ver.startswith(("3.1", "3.2")):
+            return "draft2020"
+
+    return "auto"
+
+
+def _to_finite_decimal(value: Any) -> Optional[Decimal]:
+    """Convert a JSON numeric value (excluding bool, NaN, Inf) to normalized Decimal."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite():
+        return None
+    if dec == 0:
+        return Decimal(0)
+    return dec
+
+
+def _normalize_numeric_output(dec: Decimal, *, is_int: bool) -> Any:
+    """Convert finite Decimal into Python int or finite float (with -0.0 normalized)."""
+    if dec == 0:
+        return 0 if is_int else 0.0
+    if is_int:
+        if dec != dec.to_integral_value():
+            return _BODY_GEN_FAILED
+        return int(dec)
+    try:
+        val = float(dec)
+    except (OverflowError, ValueError):
+        return _BODY_GEN_FAILED
+    if not math.isfinite(val):
+        return _BODY_GEN_FAILED
+    return 0.0 if val == 0 else val
+
+
+def _validate_and_normalize_output(
+    cand_d: Decimal,
+    *,
+    is_int: bool,
+    low_d: Optional[Decimal],
+    low_excl: bool,
+    high_d: Optional[Decimal],
+    high_excl: bool,
+    mult_d: Optional[Decimal],
+) -> Any:
+    out = _normalize_numeric_output(cand_d, is_int=is_int)
+    if out is _BODY_GEN_FAILED:
+        return _BODY_GEN_FAILED
+    if not is_int:
+        out_d = _to_finite_decimal(out)
+        if out_d is None or not _is_valid_numeric_decimal(
+            out_d,
+            is_int=False,
+            low_d=low_d,
+            low_excl=low_excl,
+            high_d=high_d,
+            high_excl=high_excl,
+            mult_d=mult_d,
+        ):
+            return _BODY_GEN_FAILED
+    return out
+
+
+def _is_valid_numeric_decimal(
+    cand_d: Decimal,
+    *,
+    is_int: bool,
+    low_d: Optional[Decimal],
+    low_excl: bool,
+    high_d: Optional[Decimal],
+    high_excl: bool,
+    mult_d: Optional[Decimal],
+) -> bool:
+    if is_int and cand_d != cand_d.to_integral_value():
+        return False
+    if low_d is not None:
+        if low_excl and cand_d <= low_d:
+            return False
+        if not low_excl and cand_d < low_d:
+            return False
+    if high_d is not None:
+        if high_excl and cand_d >= high_d:
+            return False
+        if not high_excl and cand_d > high_d:
+            return False
+    if mult_d is not None:
+        try:
+            rem = cand_d % mult_d
+        except InvalidOperation:
+            return False
+        if rem != 0:
+            return False
+    return True
 
 
 def _synthesize_number_value(
@@ -967,79 +1811,1030 @@ def _synthesize_number_value(
     *,
     is_int: bool,
     sensitive: bool,
+    root_doc: Optional[dict[str, Any]] = None,
 ) -> Any:
+    dialect = _detect_numeric_dialect(schema, root_doc)
+
+    # 1. Parse and validate multipleOf
+    mult_d: Optional[Decimal] = None
+    if "multipleOf" in schema and schema["multipleOf"] is not None:
+        mult_d = _to_finite_decimal(schema["multipleOf"])
+        if mult_d is None or mult_d <= 0:
+            return _BODY_GEN_FAILED
+
+    # 2. Parse inclusive minimum / maximum
+    low_d: Optional[Decimal] = None
+    low_excl = False
+    if "minimum" in schema and schema["minimum"] is not None:
+        low_d = _to_finite_decimal(schema["minimum"])
+        if low_d is None:
+            return _BODY_GEN_FAILED
+
+    high_d: Optional[Decimal] = None
+    high_excl = False
+    if "maximum" in schema and schema["maximum"] is not None:
+        high_d = _to_finite_decimal(schema["maximum"])
+        if high_d is None:
+            return _BODY_GEN_FAILED
+
+    # 3. Parse exclusiveMinimum / exclusiveMaximum according to dialect
+    if "exclusiveMinimum" in schema and schema["exclusiveMinimum"] is not None:
+        excl_min = schema["exclusiveMinimum"]
+        if isinstance(excl_min, bool):
+            if dialect == "draft2020" or low_d is None:
+                return _BODY_GEN_FAILED
+            low_excl = excl_min
+        else:
+            if dialect == "draft4":
+                return _BODY_GEN_FAILED
+            excl_min_d = _to_finite_decimal(excl_min)
+            if excl_min_d is None:
+                return _BODY_GEN_FAILED
+            if low_d is None or excl_min_d > low_d:
+                low_d = excl_min_d
+                low_excl = True
+            elif excl_min_d == low_d:
+                low_excl = True
+
+    if "exclusiveMaximum" in schema and schema["exclusiveMaximum"] is not None:
+        excl_max = schema["exclusiveMaximum"]
+        if isinstance(excl_max, bool):
+            if dialect == "draft2020" or high_d is None:
+                return _BODY_GEN_FAILED
+            high_excl = excl_max
+        else:
+            if dialect == "draft4":
+                return _BODY_GEN_FAILED
+            excl_max_d = _to_finite_decimal(excl_max)
+            if excl_max_d is None:
+                return _BODY_GEN_FAILED
+            if high_d is None or excl_max_d < high_d:
+                high_d = excl_max_d
+                high_excl = True
+            elif excl_max_d == high_d:
+                high_excl = True
+
+    if low_d is not None and high_d is not None:
+        if low_d > high_d:
+            return _BODY_GEN_FAILED
+        if low_d == high_d and (low_excl or high_excl):
+            return _BODY_GEN_FAILED
+
+    # 4. Validate enum candidates against all constraints
     enum_vals = schema.get("enum")
     if isinstance(enum_vals, list) and enum_vals:
-        nums = [
-            v for v in enum_vals
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-            and (not is_int or isinstance(v, int))
-        ]
-        if not nums:
+        valid_enum_decs: list[Decimal] = []
+        for raw_v in enum_vals:
+            cand_d = _to_finite_decimal(raw_v)
+            if cand_d is None:
+                continue
+            if _is_valid_numeric_decimal(
+                cand_d,
+                is_int=is_int,
+                low_d=low_d,
+                low_excl=low_excl,
+                high_d=high_d,
+                high_excl=high_excl,
+                mult_d=mult_d,
+            ):
+                valid_enum_decs.append(cand_d)
+        if not valid_enum_decs:
             return _BODY_GEN_FAILED
-        return min(nums) if sensitive else nums[0]
-
-    raw_min = schema.get("minimum")
-    raw_max = schema.get("maximum")
-    excl_min = schema.get("exclusiveMinimum")
-    excl_max = schema.get("exclusiveMaximum")
-
-    low: Optional[float] = float(raw_min) if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else None
-    high: Optional[float] = float(raw_max) if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) else None
-
-    if isinstance(excl_min, (int, float)) and not isinstance(excl_min, bool):
-        min_bound = float(math.floor(excl_min) + 1) if is_int else (float(excl_min) + 0.5)
-        low = max(low, min_bound) if low is not None else min_bound
-    if isinstance(excl_max, (int, float)) and not isinstance(excl_max, bool):
-        max_bound = float(math.ceil(excl_max) - 1) if is_int else (float(excl_max) - 0.5)
-        high = min(high, max_bound) if high is not None else max_bound
-
-    if is_int:
-        low_i = math.ceil(low) if low is not None else None
-        high_i = math.floor(high) if high is not None else None
-        if low_i is not None and high_i is not None and low_i > high_i:
-            return _BODY_GEN_FAILED
-        if not sensitive:
-            for cand_key in ("default", "example"):
-                cand = schema.get(cand_key)
-                if isinstance(cand, int) and not isinstance(cand, bool):
-                    if (low_i is None or cand >= low_i) and (high_i is None or cand <= high_i):
-                        return cand
         if sensitive:
-            if low_i is not None:
-                return max(0, low_i) if (high_i is None or max(0, low_i) <= high_i) else low_i
-            if high_i is not None:
-                return min(0, high_i)
-            return 0
-        if low_i is not None and high_i is not None:
-            return 1 if low_i <= 1 <= high_i else low_i
-        if low_i is not None:
-            return max(1, low_i)
-        if high_i is not None:
-            return min(1, high_i)
-        return 1
+            chosen_d = min(valid_enum_decs, key=lambda d: (abs(d), d))
+        else:
+            chosen_d = valid_enum_decs[0]
+        return _normalize_numeric_output(chosen_d, is_int=is_int)
 
-    if low is not None and high is not None and low > high:
-        return _BODY_GEN_FAILED
+    # 5. Validate default / example for non-sensitive fields
     if not sensitive:
         for cand_key in ("default", "example"):
-            cand = schema.get(cand_key)
-            if isinstance(cand, (int, float)) and not isinstance(cand, bool):
-                if (low is None or cand >= low) and (high is None or cand <= high):
-                    return float(cand)
+            raw_cand = schema.get(cand_key)
+            cand_d = _to_finite_decimal(raw_cand)
+            if cand_d is None:
+                continue
+            if _is_valid_numeric_decimal(
+                cand_d,
+                is_int=is_int,
+                low_d=low_d,
+                low_excl=low_excl,
+                high_d=high_d,
+                high_excl=high_excl,
+                mult_d=mult_d,
+            ):
+                out = _normalize_numeric_output(cand_d, is_int=is_int)
+                if out is not _BODY_GEN_FAILED:
+                    return out
+
+    # 6. Deterministic feasible candidate synthesis using exact Decimal arithmetic
+    step_d: Optional[Decimal] = None
+    if is_int:
+        if mult_d is None:
+            step_d = Decimal(1)
+        else:
+            try:
+                frac = Fraction(mult_d)
+                step_d = Decimal(frac.numerator)
+            except (ValueError, ZeroDivisionError):
+                return _BODY_GEN_FAILED
+    elif mult_d is not None:
+        step_d = mult_d
+
+    if step_d is not None:
+        if step_d <= 0:
+            return _BODY_GEN_FAILED
+        try:
+            k_min: Optional[int] = None
+            if low_d is not None:
+                k_min = int((low_d / step_d).to_integral_value(rounding=ROUND_CEILING))
+                while Decimal(k_min) * step_d < low_d or (
+                    low_excl and Decimal(k_min) * step_d <= low_d
+                ):
+                    k_min += 1
+
+            k_max: Optional[int] = None
+            if high_d is not None:
+                k_max = int((high_d / step_d).to_integral_value(rounding=ROUND_FLOOR))
+                while Decimal(k_max) * step_d > high_d or (
+                    high_excl and Decimal(k_max) * step_d >= high_d
+                ):
+                    k_max -= 1
+        except (InvalidOperation, ValueError, OverflowError):
+            return _BODY_GEN_FAILED
+
+        if k_min is not None and k_max is not None and k_min > k_max:
+            return _BODY_GEN_FAILED
+
+        def _in_k_range(k: int) -> bool:
+            return (k_min is None or k >= k_min) and (k_max is None or k <= k_max)
+
+        chosen_k: Optional[int] = None
+        if sensitive:
+            if _in_k_range(0):
+                chosen_k = 0
+            elif k_min is not None and k_min > 0:
+                chosen_k = k_min
+            elif k_max is not None and k_max < 0:
+                chosen_k = k_max
+            elif k_min is not None:
+                chosen_k = k_min
+            else:
+                chosen_k = k_max
+        else:
+            # Prefer 1 when 1 is an exact multiple and inside bounds
+            try:
+                one_q = Decimal(1) / step_d
+                if one_q == one_q.to_integral_value() and _in_k_range(int(one_q)):
+                    chosen_k = int(one_q)
+            except (InvalidOperation, ValueError):
+                pass
+            if chosen_k is None:
+                if _in_k_range(1):
+                    chosen_k = 1
+                elif k_min is not None:
+                    chosen_k = k_min
+                elif k_max is not None:
+                    chosen_k = k_max
+                else:
+                    chosen_k = 1
+
+        if chosen_k is None:
+            return _BODY_GEN_FAILED
+        cand_d = Decimal(chosen_k) * step_d
+        if not _is_valid_numeric_decimal(
+            cand_d,
+            is_int=is_int,
+            low_d=low_d,
+            low_excl=low_excl,
+            high_d=high_d,
+            high_excl=high_excl,
+            mult_d=mult_d,
+        ):
+            return _BODY_GEN_FAILED
+        return _validate_and_normalize_output(
+            cand_d,
+            is_int=is_int,
+            low_d=low_d,
+            low_excl=low_excl,
+            high_d=high_d,
+            high_excl=high_excl,
+            mult_d=mult_d,
+        )
+
+    # Unstepped number schema (mult_d is None and not is_int)
+    candidates: list[Decimal] = []
     if sensitive:
-        if low is not None:
-            return max(0.0, low) if (high is None or max(0.0, low) <= high) else low
-        if high is not None:
-            return min(0.0, high)
-        return 0.0
-    if low is not None and high is not None:
-        return 1.0 if low <= 1.0 <= high else low
-    if low is not None:
-        return max(1.0, low)
-    if high is not None:
-        return min(1.0, high)
-    return 1.0
+        candidates.append(Decimal(0))
+    else:
+        candidates.append(Decimal(1))
+        candidates.append(Decimal(0))
+
+    if low_d is not None and not low_excl:
+        candidates.append(low_d)
+    if high_d is not None and not high_excl:
+        candidates.append(high_d)
+    if low_d is not None and high_d is not None:
+        candidates.append((low_d + high_d) / Decimal(2))
+    elif low_d is not None:
+        for delta in (Decimal("1"), Decimal("0.5"), Decimal("0.1"), Decimal("0.01")):
+            candidates.append(low_d + delta)
+    elif high_d is not None:
+        for delta in (Decimal("1"), Decimal("0.5"), Decimal("0.1"), Decimal("0.01")):
+            candidates.append(high_d - delta)
+
+    for cand_d in candidates:
+        if _is_valid_numeric_decimal(
+            cand_d,
+            is_int=False,
+            low_d=low_d,
+            low_excl=low_excl,
+            high_d=high_d,
+            high_excl=high_excl,
+            mult_d=None,
+        ):
+            out = _validate_and_normalize_output(
+                cand_d,
+                is_int=False,
+                low_d=low_d,
+                low_excl=low_excl,
+                high_d=high_d,
+                high_excl=high_excl,
+                mult_d=None,
+            )
+            if out is not _BODY_GEN_FAILED:
+                return out
+    return _BODY_GEN_FAILED
+
+
+_MAX_ARRAY_MIN_ITEMS = 5
+
+
+def _json_schema_canonical_key(val: Any) -> Any:
+    """Return a hashable structural key honoring JSON Schema equality (bool != int, 1 == 1.0)."""
+    if isinstance(val, bool):
+        return ("bool", val)
+    if val is None:
+        return ("null", None)
+    if isinstance(val, (int, float)):
+        dec = _to_finite_decimal(val)
+        if dec is not None:
+            return ("num", Decimal(0) if dec == 0 else dec)
+        return ("num_raw", str(val))
+    if isinstance(val, str):
+        return ("str", val)
+    if isinstance(val, list):
+        return ("arr", tuple(_json_schema_canonical_key(item) for item in val))
+    if isinstance(val, Mapping):
+        return (
+            "obj",
+            tuple(sorted((str(k), _json_schema_canonical_key(v)) for k, v in val.items())),
+        )
+    return ("other", repr(val))
+
+
+def _resolve_array_tuple_shape(
+    resolved: dict[str, Any],
+    root_doc: Optional[dict[str, Any]],
+) -> tuple[bool, Optional[list[Any]], Any]:
+    """Resolve ``(ok, prefix_schemas, extra_item_schema)`` for homogeneous or tuple array schemas."""
+    dialect = _detect_numeric_dialect(resolved, root_doc)
+    has_prefix = "prefixItems" in resolved
+    raw_items = resolved.get("items")
+
+    if dialect == "draft4":
+        if has_prefix:
+            return False, None, None
+        if isinstance(raw_items, list):
+            if not all(isinstance(item, (dict, bool)) for item in raw_items):
+                return False, None, None
+            extra = resolved.get("additionalItems", True)
+            if not isinstance(extra, (dict, bool)):
+                return False, None, None
+            return True, list(raw_items), extra
+        if raw_items is not None and not isinstance(raw_items, (dict, bool)):
+            return False, None, None
+        return True, None, raw_items
+
+    if dialect == "draft2020":
+        if isinstance(raw_items, list):
+            return False, None, None
+        if has_prefix:
+            raw_prefix = resolved.get("prefixItems")
+            if not isinstance(raw_prefix, list) or not all(
+                isinstance(item, (dict, bool)) for item in raw_prefix
+            ):
+                return False, None, None
+            extra = resolved.get("items", True)
+            if not isinstance(extra, (dict, bool)):
+                return False, None, None
+            return True, list(raw_prefix), extra
+        if raw_items is not None and not isinstance(raw_items, (dict, bool)):
+            return False, None, None
+        return True, None, raw_items
+
+    # Auto dialect when root_doc is omitted
+    if has_prefix:
+        if isinstance(raw_items, list):
+            return False, None, None
+        raw_prefix = resolved.get("prefixItems")
+        if not isinstance(raw_prefix, list) or not all(
+            isinstance(item, (dict, bool)) for item in raw_prefix
+        ):
+            return False, None, None
+        extra = resolved.get("items", True)
+        if not isinstance(extra, (dict, bool)):
+            return False, None, None
+        return True, list(raw_prefix), extra
+
+    if isinstance(raw_items, list):
+        if not all(isinstance(item, (dict, bool)) for item in raw_items):
+            return False, None, None
+        extra = resolved.get("additionalItems", True)
+        if not isinstance(extra, (dict, bool)):
+            return False, None, None
+        return True, list(raw_items), extra
+
+    if raw_items is not None and not isinstance(raw_items, (dict, bool)):
+        return False, None, None
+    return True, None, raw_items
+
+
+def _matches_item_schema(
+    elem: Any,
+    schema: Any,
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> bool:
+    """Validate an existing value against an item schema with cycle/depth/privilege checks."""
+    if _depth > 5:
+        return False
+    if schema is True or schema is None:
+        if sensitive:
+            return _is_safe_unconstrained_sensitive_value(elem)
+        return True
+    if schema is False:
+        return False
+    if not isinstance(schema, dict):
+        return False
+
+    ancestor_refs = set(_seen_refs or ())
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref in ancestor_refs:
+        return False
+
+    resolved, active_bundled, seen_refs = _resolve_local_ref(
+        schema,
+        root_doc,
+        bundled=bundled,
+        _seen=ancestor_refs,
+    )
+    if not isinstance(resolved, dict) or isinstance(resolved.get("$ref"), str):
+        return False
+    next_seen = frozenset(seen_refs)
+
+    if isinstance(resolved.get("allOf"), list) and resolved["allOf"]:
+        if not all(
+            _matches_item_schema(
+                elem,
+                sub,
+                root_doc,
+                bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth + 1,
+                _seen_refs=next_seen,
+            )
+            for sub in resolved["allOf"]
+        ):
+            return False
+
+    if isinstance(resolved.get("anyOf"), list) and resolved["anyOf"]:
+        if not any(
+            _matches_item_schema(
+                elem,
+                sub,
+                root_doc,
+                bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth + 1,
+                _seen_refs=next_seen,
+            )
+            for sub in resolved["anyOf"]
+        ):
+            return False
+
+    if isinstance(resolved.get("oneOf"), list) and resolved["oneOf"]:
+        matches = sum(
+            1
+            for sub in resolved["oneOf"]
+            if _matches_item_schema(
+                elem,
+                sub,
+                root_doc,
+                bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth + 1,
+                _seen_refs=next_seen,
+            )
+        )
+        if matches != 1:
+            return False
+
+    if isinstance(resolved.get("enum"), list):
+        elem_key = _json_schema_canonical_key(elem)
+        if not any(_json_schema_canonical_key(v) == elem_key for v in resolved["enum"]):
+            return False
+
+    raw_type = resolved.get("type")
+    allowed_types: Optional[set[str]] = None
+    if isinstance(raw_type, list):
+        allowed_types = {str(t).strip().lower() for t in raw_type}
+    elif raw_type is not None:
+        allowed_types = {str(raw_type).strip().lower()}
+
+    if elem is None:
+        return allowed_types is None or "null" in allowed_types
+    if isinstance(elem, bool):
+        if allowed_types is not None and "boolean" not in allowed_types:
+            return False
+        if sensitive and elem is True:
+            return False
+        return True
+    if isinstance(elem, (int, float)):
+        dec = _to_finite_decimal(elem)
+        if dec is None:
+            return False
+        is_integral = dec == dec.to_integral_value()
+        if allowed_types is not None:
+            if "number" in allowed_types:
+                type_is_int = False
+            elif "integer" in allowed_types and is_integral:
+                type_is_int = True
+            else:
+                return False
+        else:
+            type_is_int = False
+        check_schema = dict(resolved)
+        check_schema["enum"] = [elem]
+        return (
+            _synthesize_number_value(
+                check_schema,
+                is_int=type_is_int,
+                sensitive=sensitive,
+                root_doc=root_doc,
+            )
+            is not _BODY_GEN_FAILED
+        )
+    if isinstance(elem, str):
+        if allowed_types is not None and "string" not in allowed_types:
+            return False
+        check_schema = dict(resolved)
+        check_schema["enum"] = [elem]
+        return (
+            _synthesize_string_value(
+                check_schema,
+                field_name=field_name,
+                sensitive=sensitive,
+            )
+            is not _BODY_GEN_FAILED
+        )
+    if isinstance(elem, list):
+        if allowed_types is not None and "array" not in allowed_types:
+            return False
+        return _is_valid_array_candidate(
+            elem,
+            resolved,
+            root_doc,
+            bundled=active_bundled,
+            field_name=field_name,
+            sensitive=sensitive,
+            _depth=_depth + 1,
+            _seen_refs=next_seen,
+        )
+    if isinstance(elem, Mapping):
+        if allowed_types is not None and "object" not in allowed_types:
+            return False
+        return _is_valid_object_candidate(
+            elem,
+            resolved,
+            root_doc,
+            bundled=active_bundled,
+            field_name=field_name,
+            sensitive=sensitive,
+            _depth=_depth,
+            _seen_refs=next_seen,
+        )
+    return False
+
+
+def _is_valid_array_candidate(
+    cand: Any,
+    resolved: dict[str, Any],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> bool:
+    """Validate an array candidate against minItems, maxItems, uniqueItems, items/prefixItems, and privilege safety."""
+    if not isinstance(cand, list) or _depth > 5:
+        return False
+    if any(k in resolved for k in ("contains", "minContains", "maxContains")):
+        return False
+
+    raw_min = resolved.get("minItems")
+    if raw_min is not None:
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+            return False
+        min_items = raw_min
+    else:
+        min_items = 0
+
+    raw_max = resolved.get("maxItems")
+    if raw_max is not None:
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+            return False
+        max_items: Optional[int] = raw_max
+    else:
+        max_items = None
+
+    if max_items is not None and min_items > max_items:
+        return False
+    if len(cand) < min_items or (max_items is not None and len(cand) > max_items):
+        return False
+
+    raw_unique = resolved.get("uniqueItems")
+    if raw_unique is not None and not isinstance(raw_unique, bool):
+        return False
+    if raw_unique:
+        seen_keys: set[Any] = set()
+        for elem in cand:
+            key = _json_schema_canonical_key(elem)
+            if key in seen_keys:
+                return False
+            seen_keys.add(key)
+
+    shape_ok, prefix_items, extra_item_schema = _resolve_array_tuple_shape(resolved, root_doc)
+    if not shape_ok:
+        return False
+
+    for idx, elem in enumerate(cand):
+        if prefix_items is not None and idx < len(prefix_items):
+            elem_schema = prefix_items[idx]
+        else:
+            elem_schema = extra_item_schema
+        if not _matches_item_schema(
+            elem,
+            elem_schema,
+            root_doc,
+            bundled=bundled,
+            field_name=field_name,
+            sensitive=sensitive,
+            _depth=_depth,
+            _seen_refs=_seen_refs,
+        ):
+            return False
+    return True
+
+
+def _synthesize_distinct_candidates(
+    item_schema: Any,
+    count: int,
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+    forbidden_keys: Optional[set[Any]] = None,
+) -> Any:
+    """Synthesize *count* structurally unique items matching *item_schema*, or return _BODY_GEN_FAILED."""
+    if count <= 0:
+        return []
+    if _depth > 5 or item_schema is False:
+        return _BODY_GEN_FAILED
+
+    used_keys: set[Any] = set(forbidden_keys or ())
+    results: list[Any] = []
+
+    def _try_add(val: Any) -> bool:
+        if val is _BODY_GEN_FAILED:
+            return False
+        k = _json_schema_canonical_key(val)
+        if k in used_keys:
+            return False
+        used_keys.add(k)
+        results.append(val)
+        return True
+
+    if item_schema is True or item_schema is None:
+        prefix = "user_item" if sensitive else "item"
+        idx = 1
+        while len(results) < count and idx <= 20:
+            _try_add(f"{prefix}_{idx}")
+            idx += 1
+        return results if len(results) == count else _BODY_GEN_FAILED
+
+    if not isinstance(item_schema, dict):
+        return _BODY_GEN_FAILED
+
+    ancestor_refs = set(_seen_refs or ())
+    ref = item_schema.get("$ref")
+    if isinstance(ref, str) and ref in ancestor_refs:
+        return _BODY_GEN_FAILED
+
+    resolved, active_bundled, seen_refs = _resolve_local_ref(
+        item_schema,
+        root_doc,
+        bundled=bundled,
+        _seen=ancestor_refs,
+    )
+    if not isinstance(resolved, dict) or isinstance(resolved.get("$ref"), str):
+        return _BODY_GEN_FAILED
+    next_seen = frozenset(seen_refs)
+
+    primary = _synthesize_schema_value(
+        item_schema,
+        root_doc,
+        bundled=bundled,
+        field_name=field_name,
+        sensitive=sensitive,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+    )
+    if primary is _BODY_GEN_FAILED:
+        return _BODY_GEN_FAILED
+    _try_add(primary)
+    if len(results) >= count:
+        return results[:count]
+
+    for combiner in ("oneOf", "anyOf"):
+        variants = resolved.get(combiner)
+        if isinstance(variants, list) and variants:
+            for variant in variants:
+                if len(results) >= count:
+                    break
+                if isinstance(variant, dict) and str(variant.get("type") or "").strip().lower() == "null":
+                    continue
+                cand = _synthesize_schema_value(
+                    variant,
+                    root_doc,
+                    bundled=active_bundled,
+                    field_name=field_name,
+                    sensitive=sensitive,
+                    _depth=_depth + 1,
+                    _seen_refs=next_seen,
+                )
+                _try_add(cand)
+                if len(results) < count:
+                    sub_more = _synthesize_distinct_candidates(
+                        variant,
+                        count - len(results),
+                        root_doc,
+                        bundled=active_bundled,
+                        field_name=field_name,
+                        sensitive=sensitive,
+                        _depth=_depth + 1,
+                        _seen_refs=next_seen,
+                        forbidden_keys=used_keys,
+                    )
+                    if sub_more is not _BODY_GEN_FAILED:
+                        for sub_item in sub_more:
+                            _try_add(sub_item)
+                            if len(results) >= count:
+                                break
+            return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    enum_vals = resolved.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        for ev in enum_vals:
+            if len(results) >= count:
+                break
+            probe_schema = dict(resolved)
+            probe_schema["enum"] = [ev]
+            cand = _synthesize_schema_value(
+                probe_schema,
+                root_doc,
+                bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth,
+                _seen_refs=_seen_refs,
+            )
+            _try_add(cand)
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    raw_type = resolved.get("type")
+    if isinstance(raw_type, list):
+        cands = [str(t).strip().lower() for t in raw_type if str(t).strip().lower() != "null"]
+        item_type = cands[0] if cands else "null"
+    else:
+        item_type = str(raw_type or "").strip().lower()
+    if not item_type:
+        if (
+            isinstance(resolved.get("properties"), dict)
+            or isinstance(resolved.get("required"), list)
+            or any(
+                k in resolved
+                for k in ("minProperties", "maxProperties", "additionalProperties", "propertyNames")
+            )
+        ):
+            item_type = "object"
+        elif isinstance(resolved.get("items"), (dict, list)) or "prefixItems" in resolved:
+            item_type = "array"
+        elif any(k in resolved for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")):
+            item_type = "number"
+
+    if item_type == "boolean":
+        if not sensitive:
+            _try_add(True)
+            _try_add(False)
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    if item_type in ("integer", "number"):
+        is_int = item_type == "integer"
+        base_d = _to_finite_decimal(primary)
+        mult_d = _to_finite_decimal(resolved.get("multipleOf"))
+        if is_int:
+            if mult_d is not None and mult_d > 0:
+                step = Decimal(Fraction(mult_d).numerator)
+            else:
+                step = Decimal(1)
+            steps = [step * i for i in range(1, 16)] + [-step * i for i in range(1, 16)]
+        else:
+            if mult_d is not None and mult_d > 0:
+                steps = [mult_d * i for i in range(1, 16)] + [-mult_d * i for i in range(1, 16)]
+            else:
+                steps = [
+                    Decimal("1"), Decimal("0.5"), Decimal("0.25"), Decimal("0.1"),
+                    Decimal("0.01"), Decimal("0.001"),
+                    Decimal("-1"), Decimal("-0.5"), Decimal("-0.1"), Decimal("-0.01"),
+                ]
+        if base_d is not None:
+            for delta in steps:
+                if len(results) >= count:
+                    break
+                probe_num = _normalize_numeric_output(base_d + delta, is_int=is_int)
+                if probe_num is _BODY_GEN_FAILED:
+                    continue
+                probe_sch = dict(resolved)
+                probe_sch["enum"] = [probe_num]
+                cand = _synthesize_number_value(
+                    probe_sch, is_int=is_int, sensitive=sensitive, root_doc=root_doc
+                )
+                _try_add(cand)
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    if item_type == "string":
+        fmt = str(resolved.get("format") or "").strip().lower()
+        str_probes: list[str] = []
+        if fmt == "uuid":
+            str_probes.extend(f"{i}{i}{i}{i}{i}{i}{i}{i}-1111-1111-1111-111111111111" for i in range(2, 9))
+        elif fmt == "email":
+            str_probes.extend(f"user{i}@example.com" for i in range(1, 10))
+        elif fmt in ("uri", "url"):
+            str_probes.extend(f"https://example.com/{i}" for i in range(1, 10))
+        elif fmt == "date":
+            str_probes.extend(f"2026-01-0{i}" for i in range(2, 10))
+        elif fmt in ("date-time", "datetime"):
+            str_probes.extend(f"2026-01-0{i}T00:00:00Z" for i in range(2, 10))
+        elif fmt == "byte":
+            str_probes.extend(["dGVzdDE=", "dGVzdDI=", "dGVzdDM=", "dGVzdDQ=", "dGVzdDU="])
+        elif isinstance(primary, str):
+            base_str = primary
+            for i in range(1, 10):
+                str_probes.append(f"{base_str}_{i}")
+                str_probes.append(f"item_{i}")
+            if base_str:
+                for idx in range(len(base_str)):
+                    ch = base_str[idx]
+                    alts = ("1", "2", "3", "4") if ch.isdigit() else (("B", "C", "D", "E") if ch.isupper() else ("b", "c", "d", "e"))
+                    for alt in alts:
+                        str_probes.append(base_str[:idx] + alt + base_str[idx + 1:])
+                        if len(str_probes) >= 32:
+                            break
+                    if len(str_probes) >= 32:
+                        break
+        for sp in str_probes:
+            if len(results) >= count:
+                break
+            probe_sch = dict(resolved)
+            probe_sch["enum"] = [sp]
+            cand = _synthesize_string_value(probe_sch, field_name=field_name, sensitive=sensitive)
+            _try_add(cand)
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    if item_type == "object" and isinstance(primary, dict):
+        obj_props, _ = _collect_object_schema_shape(
+            resolved, root_doc, bundled=active_bundled, _depth=_depth, _seen_refs=_seen_refs
+        )
+        if obj_props:
+            for prop_k in sorted(primary.keys()):
+                if prop_k not in obj_props or _is_sensitive_privilege_field(prop_k):
+                    continue
+                prop_alts = _synthesize_distinct_candidates(
+                    obj_props[prop_k],
+                    count,
+                    root_doc,
+                    bundled=active_bundled,
+                    field_name=prop_k,
+                    sensitive=sensitive,
+                    _depth=_depth + 1,
+                    _seen_refs=next_seen,
+                )
+                if prop_alts is not _BODY_GEN_FAILED and len(prop_alts) >= count:
+                    for alt_v in prop_alts:
+                        cloned = copy.deepcopy(primary)
+                        cloned[prop_k] = copy.deepcopy(alt_v)
+                        _try_add(cloned)
+                        if len(results) >= count:
+                            return results[:count]
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    if item_type == "array" and isinstance(primary, list):
+        raw_inner_min = resolved.get("minItems")
+        inner_min = raw_inner_min if isinstance(raw_inner_min, int) and not isinstance(raw_inner_min, bool) and raw_inner_min >= 0 else 0
+        raw_inner_max = resolved.get("maxItems")
+        inner_max = raw_inner_max if isinstance(raw_inner_max, int) and not isinstance(raw_inner_max, bool) and raw_inner_max >= 0 else _MAX_ARRAY_MIN_ITEMS
+        for target_len in range(inner_min + 1, min(_MAX_ARRAY_MIN_ITEMS, inner_max) + 1):
+            if len(results) >= count:
+                break
+            varied_sch = dict(resolved)
+            varied_sch["minItems"] = target_len
+            cand = _synthesize_array_value(
+                varied_sch,
+                root_doc,
+                bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth,
+                _seen_refs=_seen_refs,
+            )
+            _try_add(cand)
+        return results[:count] if len(results) >= count else _BODY_GEN_FAILED
+
+    return _BODY_GEN_FAILED
+
+
+def _synthesize_array_value(
+    resolved: dict[str, Any],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> Any:
+    """Synthesize a bounded, schema-valid array satisfying minItems, maxItems, uniqueItems, and tuple/item schemas."""
+    if any(k in resolved for k in ("contains", "minContains", "maxContains")):
+        return _BODY_GEN_FAILED
+
+    raw_min = resolved.get("minItems")
+    if raw_min is not None:
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+            return _BODY_GEN_FAILED
+        min_items = raw_min
+    else:
+        min_items = 0
+
+    raw_max = resolved.get("maxItems")
+    if raw_max is not None:
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+            return _BODY_GEN_FAILED
+        max_items: Optional[int] = raw_max
+    else:
+        max_items = None
+
+    if max_items is not None and min_items > max_items:
+        return _BODY_GEN_FAILED
+    if min_items > _MAX_ARRAY_MIN_ITEMS:
+        return _BODY_GEN_FAILED
+
+    raw_unique = resolved.get("uniqueItems")
+    if raw_unique is not None and not isinstance(raw_unique, bool):
+        return _BODY_GEN_FAILED
+    unique_items = bool(raw_unique)
+
+    shape_ok, prefix_items, extra_item_schema = _resolve_array_tuple_shape(resolved, root_doc)
+    if not shape_ok:
+        return _BODY_GEN_FAILED
+
+    enum_vals = resolved.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        for cand in enum_vals:
+            if _is_valid_array_candidate(
+                cand,
+                resolved,
+                root_doc,
+                bundled=bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth,
+                _seen_refs=_seen_refs,
+            ):
+                return copy.deepcopy(cand)
+        return _BODY_GEN_FAILED
+
+    if not sensitive:
+        for cand_key in ("default", "example"):
+            cand = resolved.get(cand_key)
+            if _is_valid_array_candidate(
+                cand,
+                resolved,
+                root_doc,
+                bundled=bundled,
+                field_name=field_name,
+                sensitive=False,
+                _depth=_depth,
+                _seen_refs=_seen_refs,
+            ):
+                return copy.deepcopy(cand)
+
+    if min_items == 0:
+        return []
+
+    if prefix_items is not None:
+        if extra_item_schema is False and min_items > len(prefix_items):
+            return _BODY_GEN_FAILED
+        out: list[Any] = []
+        used_keys: set[Any] = set()
+        for idx in range(min_items):
+            elem_schema = prefix_items[idx] if idx < len(prefix_items) else extra_item_schema
+            if elem_schema is False:
+                return _BODY_GEN_FAILED
+            if unique_items:
+                distinct = _synthesize_distinct_candidates(
+                    elem_schema,
+                    1,
+                    root_doc,
+                    bundled=bundled,
+                    field_name=field_name,
+                    sensitive=sensitive,
+                    _depth=_depth + 1,
+                    _seen_refs=_seen_refs,
+                    forbidden_keys=used_keys,
+                )
+                if distinct is _BODY_GEN_FAILED or not distinct:
+                    return _BODY_GEN_FAILED
+                elem_val = distinct[0]
+                used_keys.add(_json_schema_canonical_key(elem_val))
+            else:
+                if elem_schema is True or elem_schema is None:
+                    elem_val = "user" if sensitive else "sample_text"
+                else:
+                    elem_val = _synthesize_schema_value(
+                        elem_schema,
+                        root_doc,
+                        bundled=bundled,
+                        field_name=field_name,
+                        _depth=_depth + 1,
+                        _seen_refs=_seen_refs,
+                    )
+                if elem_val is _BODY_GEN_FAILED:
+                    return _BODY_GEN_FAILED
+            out.append(elem_val)
+        return out
+
+    if extra_item_schema is False:
+        return _BODY_GEN_FAILED
+
+    if unique_items and min_items >= 2:
+        return _synthesize_distinct_candidates(
+            extra_item_schema,
+            min_items,
+            root_doc,
+            bundled=bundled,
+            field_name=field_name,
+            sensitive=sensitive,
+            _depth=_depth + 1,
+            _seen_refs=_seen_refs,
+        )
+
+    if extra_item_schema is True or extra_item_schema is None:
+        item_val = "user" if sensitive else "sample_text"
+    else:
+        item_val = _synthesize_schema_value(
+            extra_item_schema,
+            root_doc,
+            bundled=bundled,
+            field_name=field_name,
+            _depth=_depth + 1,
+            _seen_refs=_seen_refs,
+        )
+        if item_val is _BODY_GEN_FAILED:
+            return _BODY_GEN_FAILED
+    return [copy.deepcopy(item_val) for _ in range(min_items)]
 
 
 def _synthesize_schema_value(
@@ -1048,6 +2843,7 @@ def _synthesize_schema_value(
     *,
     bundled: Optional[dict[str, Any]] = None,
     field_name: str = "",
+    sensitive: bool = False,
     _depth: int = 0,
     _seen_refs: Optional[frozenset[str]] = None,
 ) -> Any:
@@ -1069,7 +2865,7 @@ def _synthesize_schema_value(
     if not isinstance(resolved, dict) or isinstance(resolved.get("$ref"), str):
         return _BODY_GEN_FAILED
 
-    sensitive = _is_sensitive_privilege_field(field_name)
+    sensitive = sensitive or _is_sensitive_privilege_field(field_name)
     next_seen = frozenset(seen_refs)
 
     # Handle oneOf / anyOf deterministically by picking the first viable non-null branch
@@ -1086,6 +2882,7 @@ def _synthesize_schema_value(
                     root_doc,
                     bundled=active_bundled,
                     field_name=field_name,
+                    sensitive=sensitive,
                     _depth=_depth + 1,
                     _seen_refs=next_seen,
                 )
@@ -1095,19 +2892,20 @@ def _synthesize_schema_value(
 
     # Handle allOf composition (object merge or single scalar variant)
     if isinstance(resolved.get("allOf"), list) and resolved["allOf"]:
-        obj_props, req_keys = _collect_object_schema_shape(
+        obj_props, _ = _collect_object_schema_shape(
             resolved,
             root_doc,
             bundled=active_bundled,
             _depth=_depth,
-            _seen_refs=_seen_refs,
+            _seen_refs=next_seen,
         )
         if obj_props is not None:
-            return _synthesize_object_from_shape(
-                obj_props,
-                req_keys,
+            return _synthesize_object_value(
+                resolved,
                 root_doc,
                 bundled=active_bundled,
+                field_name=field_name,
+                sensitive=sensitive,
                 _depth=_depth,
                 _seen_refs=next_seen,
             )
@@ -1117,6 +2915,7 @@ def _synthesize_schema_value(
                 root_doc,
                 bundled=active_bundled,
                 field_name=field_name,
+                sensitive=sensitive,
                 _depth=_depth + 1,
                 _seen_refs=next_seen,
             )
@@ -1130,65 +2929,141 @@ def _synthesize_schema_value(
         schema_type = str(raw_type or "").strip().lower()
 
     if not schema_type:
-        if isinstance(resolved.get("properties"), dict):
+        if (
+            isinstance(resolved.get("properties"), dict)
+            or isinstance(resolved.get("required"), list)
+            or any(
+                k in resolved
+                for k in ("minProperties", "maxProperties", "additionalProperties", "propertyNames")
+            )
+        ):
             schema_type = "object"
-        elif isinstance(resolved.get("items"), dict):
+        elif (
+            isinstance(resolved.get("items"), (dict, list))
+            or "prefixItems" in resolved
+            or any(k in resolved for k in ("minItems", "maxItems", "uniqueItems"))
+        ):
             schema_type = "array"
         elif isinstance(resolved.get("enum"), list) and resolved["enum"]:
-            first = resolved["enum"][0]
-            if isinstance(first, bool):
+            enum_items = resolved["enum"]
+            has_num_kw = any(
+                k in resolved
+                for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+            )
+            has_str_kw = any(
+                k in resolved for k in ("minLength", "maxLength", "pattern", "format")
+            )
+            has_arr_kw = any(
+                k in resolved for k in ("minItems", "maxItems", "uniqueItems", "items", "prefixItems")
+            )
+            kind_tags: set[str] = set()
+            for item in enum_items:
+                if isinstance(item, bool):
+                    kind_tags.add("boolean")
+                elif isinstance(item, int):
+                    kind_tags.add("integer")
+                elif isinstance(item, float):
+                    kind_tags.add("number")
+                elif isinstance(item, str):
+                    kind_tags.add("string")
+                elif item is None:
+                    kind_tags.add("null")
+                elif isinstance(item, list):
+                    kind_tags.add("array")
+                elif isinstance(item, dict):
+                    kind_tags.add("object")
+
+            if has_arr_kw or kind_tags == {"array"}:
+                if "array" not in kind_tags:
+                    return _BODY_GEN_FAILED
+                return _synthesize_array_value(
+                    resolved,
+                    root_doc,
+                    bundled=active_bundled,
+                    field_name=field_name,
+                    sensitive=sensitive,
+                    _depth=_depth,
+                    _seen_refs=next_seen,
+                )
+            if has_num_kw or kind_tags <= {"integer", "number"}:
+                if not (kind_tags & {"integer", "number"}):
+                    return _BODY_GEN_FAILED
+                is_int_enum = (kind_tags & {"integer", "number"}) == {"integer"}
+                return _synthesize_number_value(
+                    resolved,
+                    is_int=is_int_enum,
+                    sensitive=sensitive,
+                    root_doc=root_doc,
+                )
+            if has_str_kw or kind_tags == {"string"}:
+                if "string" not in kind_tags:
+                    return _BODY_GEN_FAILED
+                return _synthesize_string_value(resolved, field_name=field_name, sensitive=sensitive)
+            if kind_tags == {"object"}:
+                return _synthesize_object_value(
+                    resolved,
+                    root_doc,
+                    bundled=active_bundled,
+                    field_name=field_name,
+                    sensitive=sensitive,
+                    _depth=_depth,
+                    _seen_refs=next_seen,
+                )
+            if kind_tags == {"boolean"}:
                 schema_type = "boolean"
-            elif isinstance(first, int):
-                schema_type = "integer"
-            elif isinstance(first, float):
-                schema_type = "number"
+            elif kind_tags == {"null"}:
+                schema_type = "null"
+            elif "string" in kind_tags:
+                res = _synthesize_string_value(resolved, field_name=field_name, sensitive=sensitive)
+                if res is not _BODY_GEN_FAILED:
+                    return res
+                return _BODY_GEN_FAILED
+            elif "object" in kind_tags:
+                res = _synthesize_object_value(
+                    resolved,
+                    root_doc,
+                    bundled=active_bundled,
+                    field_name=field_name,
+                    sensitive=sensitive,
+                    _depth=_depth,
+                    _seen_refs=next_seen,
+                )
+                if res is not _BODY_GEN_FAILED:
+                    return res
+                return _BODY_GEN_FAILED
+            elif "boolean" in kind_tags:
+                schema_type = "boolean"
             else:
-                schema_type = "string"
+                return _BODY_GEN_FAILED
+        elif any(
+            k in resolved
+            for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+        ):
+            schema_type = "number"
         else:
             return _BODY_GEN_FAILED
 
     if schema_type == "object":
-        obj_props, req_keys = _collect_object_schema_shape(
+        return _synthesize_object_value(
             resolved,
             root_doc,
             bundled=active_bundled,
-            _depth=_depth,
-            _seen_refs=_seen_refs,
-        )
-        if obj_props is None:
-            return _BODY_GEN_FAILED
-        return _synthesize_object_from_shape(
-            obj_props,
-            req_keys,
-            root_doc,
-            bundled=active_bundled,
+            field_name=field_name,
+            sensitive=sensitive,
             _depth=_depth,
             _seen_refs=next_seen,
-            additional_properties=resolved.get("additionalProperties", True),
         )
 
     if schema_type == "array":
-        min_items = resolved.get("minItems") if isinstance(resolved.get("minItems"), int) else 0
-        if sensitive and min_items <= 0:
-            return []
-        if min_items <= 0:
-            return []
-        if min_items > 5:
-            return _BODY_GEN_FAILED
-        items_schema = resolved.get("items")
-        if not isinstance(items_schema, dict):
-            return _BODY_GEN_FAILED
-        item_val = _synthesize_schema_value(
-            items_schema,
+        return _synthesize_array_value(
+            resolved,
             root_doc,
             bundled=active_bundled,
             field_name=field_name,
-            _depth=_depth + 1,
+            sensitive=sensitive,
+            _depth=_depth,
             _seen_refs=next_seen,
         )
-        if item_val is _BODY_GEN_FAILED:
-            return _BODY_GEN_FAILED
-        return [copy.deepcopy(item_val) for _ in range(min_items)]
 
     if schema_type == "boolean":
         enum_vals = resolved.get("enum")
@@ -1210,7 +3085,12 @@ def _synthesize_schema_value(
         return False
 
     if schema_type in ("integer", "number"):
-        return _synthesize_number_value(resolved, is_int=(schema_type == "integer"), sensitive=sensitive)
+        return _synthesize_number_value(
+            resolved,
+            is_int=(schema_type == "integer"),
+            sensitive=sensitive,
+            root_doc=root_doc,
+        )
 
     if schema_type == "string":
         return _synthesize_string_value(resolved, field_name=field_name, sensitive=sensitive)
@@ -1221,54 +3101,554 @@ def _synthesize_schema_value(
     return _BODY_GEN_FAILED
 
 
-def _synthesize_object_from_shape(
-    props: dict[str, dict[str, Any]],
-    required_keys: set[str],
+_MAX_OBJECT_MIN_PROPERTIES = 8
+
+
+def _is_safe_unconstrained_sensitive_value(val: Any) -> bool:
+    """Return False if an unconstrained schema=True/None value contains privileged signals."""
+    if isinstance(val, str):
+        return not _is_privileged_string_value(val)
+    if isinstance(val, bool):
+        return val is False
+    if isinstance(val, (int, float)):
+        return val == 0
+    if isinstance(val, list):
+        return all(_is_safe_unconstrained_sensitive_value(item) for item in val)
+    if isinstance(val, Mapping):
+        for k, v in val.items():
+            if not _is_safe_unconstrained_sensitive_value(v):
+                return False
+        return True
+    return True
+
+
+def _extract_object_bounds(schema: dict[str, Any]) -> tuple[bool, int, Optional[int]]:
+    """Validate and extract `(ok, min_properties, max_properties)` for an object schema."""
+    raw_min = schema.get("minProperties")
+    if "minProperties" in schema:
+        if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+            return False, 0, None
+        min_props = raw_min
+    else:
+        min_props = 0
+
+    raw_max = schema.get("maxProperties")
+    if "maxProperties" in schema:
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+            return False, 0, None
+        max_props: Optional[int] = raw_max
+    else:
+        max_props = None
+
+    if max_props is not None and min_props > max_props:
+        return False, 0, None
+    return True, min_props, max_props
+
+
+def _is_valid_property_name(
+    name: str,
+    prop_names_schema: Any,
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> bool:
+    """Validate an object property name against a JSON Schema `propertyNames` constraint."""
+    if prop_names_schema is None or prop_names_schema is True:
+        return True
+    if prop_names_schema is False or not isinstance(prop_names_schema, dict):
+        return False
+
+    resolved_pn, active_pn_bundled, pn_seen = _resolve_local_ref(
+        prop_names_schema,
+        root_doc,
+        bundled=bundled,
+        _seen=set(_seen_refs or ()),
+    )
+    if not isinstance(resolved_pn, dict) or isinstance(resolved_pn.get("$ref"), str):
+        return False
+
+    if "const" in resolved_pn and resolved_pn["const"] != name:
+        return False
+
+    return _matches_item_schema(
+        name,
+        prop_names_schema,
+        root_doc,
+        bundled=active_pn_bundled,
+        field_name="",
+        sensitive=False,
+        _depth=0,
+        _seen_refs=frozenset(pn_seen) if pn_seen else _seen_refs,
+    )
+
+
+def _synthesize_safe_property_names(
+    prop_names_schema: Any,
+    existing_keys: set[str],
+    count_needed: int,
     root_doc: Optional[dict[str, Any]],
     *,
     bundled: Optional[dict[str, Any]] = None,
     _depth: int = 0,
     _seen_refs: Optional[frozenset[str]] = None,
-    additional_properties: Any = True,
 ) -> Any:
-    obj: dict[str, Any] = {}
+    """Generate *count_needed* distinct, non-sensitive keys matching `propertyNames`, or `_BODY_GEN_FAILED`."""
+    if count_needed <= 0:
+        return []
+    if prop_names_schema is False:
+        return _BODY_GEN_FAILED
+    if prop_names_schema is not None and not isinstance(prop_names_schema, (bool, dict)):
+        return _BODY_GEN_FAILED
 
-    for req_key in sorted(required_keys):
-        if req_key in props:
+    chosen: list[str] = []
+    used = set(existing_keys)
+
+    def _try_add(cand: Any) -> bool:
+        if not isinstance(cand, str) or cand in used or _is_sensitive_privilege_field(cand):
+            return False
+        if not _is_valid_property_name(
+            cand,
+            prop_names_schema,
+            root_doc,
+            bundled=bundled,
+            _seen_refs=_seen_refs,
+        ):
+            return False
+        used.add(cand)
+        chosen.append(cand)
+        return True
+
+    for prefix in ("prop", "extra", "field", "key"):
+        for idx in range(1, count_needed + len(existing_keys) + 12):
+            _try_add(f"{prefix}_{idx}")
+            if len(chosen) >= count_needed:
+                return chosen
+
+    if isinstance(prop_names_schema, dict):
+        resolved_pn, active_pn_bundled, pn_seen = _resolve_local_ref(
+            prop_names_schema,
+            root_doc,
+            bundled=bundled,
+            _seen=set(_seen_refs or ()),
+        )
+        if not isinstance(resolved_pn, dict) or isinstance(resolved_pn.get("$ref"), str):
+            return _BODY_GEN_FAILED
+        next_pn_seen = frozenset(pn_seen)
+
+        enum_vals = resolved_pn.get("enum")
+        if isinstance(enum_vals, list):
+            for ev in enum_vals:
+                _try_add(ev)
+                if len(chosen) >= count_needed:
+                    return chosen
+
+        str_sch = dict(resolved_pn)
+        if "type" not in str_sch:
+            str_sch["type"] = "string"
+
+        single = _synthesize_string_value(str_sch, field_name="", sensitive=False)
+        _try_add(single)
+        if len(chosen) >= count_needed:
+            return chosen
+
+        need = count_needed - len(chosen)
+        forbidden = {_json_schema_canonical_key(k) for k in used}
+        for req_count in (need + 4, need + 2, need):
+            distinct = _synthesize_distinct_candidates(
+                str_sch,
+                req_count,
+                root_doc,
+                bundled=active_pn_bundled,
+                field_name="",
+                sensitive=False,
+                _depth=_depth + 1,
+                _seen_refs=next_pn_seen,
+                forbidden_keys=forbidden,
+            )
+            if distinct is not _BODY_GEN_FAILED and isinstance(distinct, list):
+                for item in distinct:
+                    _try_add(item)
+                    if len(chosen) >= count_needed:
+                        return chosen
+                break
+
+    return chosen if len(chosen) >= count_needed else _BODY_GEN_FAILED
+
+
+def _fill_object_to_min_properties(
+    obj: dict[str, Any],
+    props: dict[str, Any],
+    min_properties: int,
+    max_properties: Optional[int],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    additional_properties: Any = True,
+    prop_names_schema: Any = None,
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+    target_cap: Optional[int] = None,
+) -> bool:
+    """Populate safe optional/additional properties into *obj* to satisfy `minProperties`."""
+    if max_properties is not None and len(obj) > max_properties:
+        return False
+
+    cap = target_cap if target_cap is not None else min_properties
+    if max_properties is not None:
+        cap = min(cap, max_properties)
+
+    for prop_name, prop_schema in props.items():
+        if prop_name in obj or len(obj) >= cap:
+            continue
+        if _is_sensitive_privilege_field(prop_name) or prop_schema is False:
+            continue
+        if not _is_valid_property_name(
+            prop_name,
+            prop_names_schema,
+            root_doc,
+            bundled=bundled,
+            _seen_refs=_seen_refs,
+        ):
+            continue
+        if prop_schema is True:
+            val: Any = "sample_text"
+        else:
             val = _synthesize_schema_value(
-                props[req_key],
+                prop_schema,
                 root_doc,
                 bundled=bundled,
-                field_name=req_key,
+                field_name=prop_name,
+                sensitive=sensitive,
                 _depth=_depth + 1,
                 _seen_refs=_seen_refs,
             )
+        if val is not _BODY_GEN_FAILED:
+            obj[prop_name] = val
+
+    if len(obj) >= min_properties:
+        return True
+
+    if additional_properties is False:
+        return False
+
+    needed = min_properties - len(obj)
+    if max_properties is not None and len(obj) + needed > max_properties:
+        return False
+
+    if additional_properties is True:
+        add_template: Any = "sample_text"
+    elif isinstance(additional_properties, dict):
+        add_template = _synthesize_schema_value(
+            additional_properties,
+            root_doc,
+            bundled=bundled,
+            field_name="",
+            sensitive=sensitive,
+            _depth=_depth + 1,
+            _seen_refs=_seen_refs,
+        )
+        if add_template is _BODY_GEN_FAILED:
+            return False
+    else:
+        return False
+
+    gen_keys = _synthesize_safe_property_names(
+        prop_names_schema,
+        set(obj.keys()),
+        needed,
+        root_doc,
+        bundled=bundled,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+    )
+    if gen_keys is _BODY_GEN_FAILED:
+        return False
+
+    for gen_k in gen_keys:
+        obj[gen_k] = copy.deepcopy(add_template)
+
+    return len(obj) >= min_properties and (max_properties is None or len(obj) <= max_properties)
+
+
+def _is_valid_object_candidate(
+    cand: Any,
+    resolved: dict[str, Any],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> bool:
+    """Validate an object candidate against bounds, required, additionalProperties, propertyNames, and privilege safety."""
+    if not isinstance(cand, Mapping) or _depth > 5:
+        return False
+
+    bounds_ok, min_props, max_props = _extract_object_bounds(resolved)
+    if not bounds_ok:
+        return False
+    if len(cand) < min_props or (max_props is not None and len(cand) > max_props):
+        return False
+
+    if "additionalProperties" in resolved:
+        add_props = resolved["additionalProperties"]
+        if not isinstance(add_props, (bool, dict)):
+            return False
+    else:
+        add_props = True
+
+    if "propertyNames" in resolved:
+        prop_names_schema = resolved["propertyNames"]
+        if not isinstance(prop_names_schema, (bool, dict)):
+            return False
+    else:
+        prop_names_schema = None
+
+    obj_props, req_keys = _collect_object_schema_shape(
+        resolved,
+        root_doc,
+        bundled=bundled,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+    )
+    if obj_props is None:
+        return False
+
+    if not all(isinstance(k, str) for k in cand.keys()):
+        return False
+    cand_keys = set(cand.keys())
+    if not req_keys.issubset(cand_keys):
+        return False
+
+    if prop_names_schema is not None:
+        for k_str in cand_keys:
+            if not _is_valid_property_name(
+                k_str,
+                prop_names_schema,
+                root_doc,
+                bundled=bundled,
+                _seen_refs=_seen_refs,
+            ):
+                return False
+
+    for k_str, raw_v in cand.items():
+        k_sens = sensitive or _is_sensitive_privilege_field(k_str)
+        if k_str in obj_props:
+            prop_sch = obj_props[k_str]
+            if not _matches_item_schema(
+                raw_v,
+                prop_sch,
+                root_doc,
+                bundled=bundled,
+                field_name=k_str,
+                sensitive=k_sens,
+                _depth=_depth + 1,
+                _seen_refs=_seen_refs,
+            ):
+                return False
+        else:
+            if add_props is False:
+                return False
+            if not _matches_item_schema(
+                raw_v,
+                add_props,
+                root_doc,
+                bundled=bundled,
+                field_name=k_str,
+                sensitive=k_sens,
+                _depth=_depth + 1,
+                _seen_refs=_seen_refs,
+            ):
+                return False
+
+    return True
+
+
+def _synthesize_object_value(
+    resolved: dict[str, Any],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    field_name: str = "",
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+) -> Any:
+    """Synthesize a schema-valid, privilege-safe object satisfying object-level constraints."""
+    bounds_ok, min_props, max_props = _extract_object_bounds(resolved)
+    if not bounds_ok or min_props > _MAX_OBJECT_MIN_PROPERTIES:
+        return _BODY_GEN_FAILED
+
+    if "additionalProperties" in resolved:
+        add_props = resolved["additionalProperties"]
+        if not isinstance(add_props, (bool, dict)):
+            return _BODY_GEN_FAILED
+    else:
+        add_props = True
+
+    if "propertyNames" in resolved:
+        prop_names_schema = resolved["propertyNames"]
+        if not isinstance(prop_names_schema, (bool, dict)):
+            return _BODY_GEN_FAILED
+    else:
+        prop_names_schema = None
+
+    obj_props, req_keys = _collect_object_schema_shape(
+        resolved,
+        root_doc,
+        bundled=bundled,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+    )
+    if obj_props is None:
+        return _BODY_GEN_FAILED
+    if max_props is not None and len(req_keys) > max_props:
+        return _BODY_GEN_FAILED
+
+    if "enum" in resolved:
+        enum_vals = resolved["enum"]
+        if not isinstance(enum_vals, list) or not enum_vals:
+            return _BODY_GEN_FAILED
+        for cand in enum_vals:
+            if _matches_item_schema(
+                cand,
+                resolved,
+                root_doc,
+                bundled=bundled,
+                field_name=field_name,
+                sensitive=sensitive,
+                _depth=_depth,
+                _seen_refs=_seen_refs,
+            ):
+                return copy.deepcopy(cand)
+        return _BODY_GEN_FAILED
+
+    for cand_key in ("default", "example"):
+        cand = resolved.get(cand_key)
+        if cand is not None and _matches_item_schema(
+            cand,
+            resolved,
+            root_doc,
+            bundled=bundled,
+            field_name=field_name,
+            sensitive=sensitive,
+            _depth=_depth,
+            _seen_refs=_seen_refs,
+        ):
+            return copy.deepcopy(cand)
+
+    return _synthesize_object_from_shape(
+        obj_props,
+        req_keys,
+        root_doc,
+        bundled=bundled,
+        sensitive=sensitive,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+        additional_properties=add_props,
+        min_properties=min_props,
+        max_properties=max_props,
+        property_names=prop_names_schema,
+    )
+
+
+def _synthesize_object_from_shape(
+    props: dict[str, Any],
+    required_keys: set[str],
+    root_doc: Optional[dict[str, Any]],
+    *,
+    bundled: Optional[dict[str, Any]] = None,
+    sensitive: bool = False,
+    _depth: int = 0,
+    _seen_refs: Optional[frozenset[str]] = None,
+    additional_properties: Any = True,
+    min_properties: int = 0,
+    max_properties: Optional[int] = None,
+    property_names: Any = None,
+) -> Any:
+    if max_properties is not None and len(required_keys) > max_properties:
+        return _BODY_GEN_FAILED
+    if max_properties is not None and min_properties > max_properties:
+        return _BODY_GEN_FAILED
+    if min_properties > _MAX_OBJECT_MIN_PROPERTIES:
+        return _BODY_GEN_FAILED
+
+    obj: dict[str, Any] = {}
+
+    for req_key in sorted(required_keys):
+        if not _is_valid_property_name(
+            req_key,
+            property_names,
+            root_doc,
+            bundled=bundled,
+            _seen_refs=_seen_refs,
+        ):
+            return _BODY_GEN_FAILED
+
+        req_sens = sensitive or _is_sensitive_privilege_field(req_key)
+        if req_key in props:
+            prop_sch = props[req_key]
+            if prop_sch is False:
+                return _BODY_GEN_FAILED
+            if prop_sch is True:
+                val: Any = "sample_text"
+            else:
+                val = _synthesize_schema_value(
+                    prop_sch,
+                    root_doc,
+                    bundled=bundled,
+                    field_name=req_key,
+                    sensitive=req_sens,
+                    _depth=_depth + 1,
+                    _seen_refs=_seen_refs,
+                )
             if val is _BODY_GEN_FAILED:
                 return _BODY_GEN_FAILED
             obj[req_key] = val
         else:
             if additional_properties is False or _is_sensitive_privilege_field(req_key):
                 return _BODY_GEN_FAILED
-            obj[req_key] = "sample_text"
+            if additional_properties is True:
+                obj[req_key] = "sample_text"
+            elif isinstance(additional_properties, dict):
+                val = _synthesize_schema_value(
+                    additional_properties,
+                    root_doc,
+                    bundled=bundled,
+                    field_name=req_key,
+                    sensitive=req_sens,
+                    _depth=_depth + 1,
+                    _seen_refs=_seen_refs,
+                )
+                if val is _BODY_GEN_FAILED:
+                    return _BODY_GEN_FAILED
+                obj[req_key] = val
+            else:
+                return _BODY_GEN_FAILED
 
     optional_budget = 4
-    for prop_name, prop_schema in props.items():
-        if prop_name in obj:
-            continue
-        if len(obj) >= len(required_keys) + optional_budget:
-            break
-        if _is_sensitive_privilege_field(prop_name):
-            continue
-        val = _synthesize_schema_value(
-            prop_schema,
-            root_doc,
-            bundled=bundled,
-            field_name=prop_name,
-            _depth=_depth + 1,
-            _seen_refs=_seen_refs,
-        )
-        if val is not _BODY_GEN_FAILED:
-            obj[prop_name] = val
+    target_cap = max(len(required_keys) + optional_budget, min_properties)
+    if max_properties is not None:
+        target_cap = min(target_cap, max_properties)
+
+    if not _fill_object_to_min_properties(
+        obj,
+        props,
+        min_properties,
+        max_properties,
+        root_doc,
+        bundled=bundled,
+        additional_properties=additional_properties,
+        prop_names_schema=property_names,
+        sensitive=sensitive,
+        _depth=_depth,
+        _seen_refs=_seen_refs,
+        target_cap=target_cap,
+    ):
+        return _BODY_GEN_FAILED
 
     return obj
 
@@ -1279,7 +3659,7 @@ def _is_explicit_non_object_schema(
     *,
     bundled: Optional[dict[str, Any]] = None,
 ) -> bool:
-    """Return True only when *schema* resolves cleanly to a non-object JSON type."""
+    """Return True only when *schema* resolves cleanly to a non-container JSON scalar/null type."""
     if not isinstance(schema, dict):
         return False
     resolved, _, _ = _resolve_local_ref(schema, root_doc, bundled=bundled)
@@ -1287,12 +3667,14 @@ def _is_explicit_non_object_schema(
         return False
     if isinstance(resolved.get("properties"), dict):
         return False
+    if "items" in resolved or "prefixItems" in resolved:
+        return False
     raw_type = resolved.get("type")
     if isinstance(raw_type, list):
         types_lower = {str(t).strip().lower() for t in raw_type}
-        return bool(types_lower) and "object" not in types_lower
+        return bool(types_lower) and "object" not in types_lower and "array" not in types_lower
     t_str = str(raw_type or "").strip().lower()
-    return t_str in ("array", "string", "integer", "number", "boolean", "null")
+    return t_str in ("string", "integer", "number", "boolean", "null")
 
 
 def _build_safe_json_body_sample(
@@ -1300,12 +3682,15 @@ def _build_safe_json_body_sample(
     root_doc: Optional[dict[str, Any]],
     *,
     bundled: Optional[dict[str, Any]] = None,
-) -> Optional[dict[str, Any]]:
-    """Synthesize a safe, schema-valid JSON object body or return None on failure."""
+) -> Optional[Union[dict[str, Any], list[Any]]]:
+    """Synthesize a safe, schema-valid JSON object or array body or return None on failure."""
     val = _synthesize_schema_value(schema, root_doc, bundled=bundled, field_name="", _depth=0)
-    if val is _BODY_GEN_FAILED or not isinstance(val, dict):
+    if val is _BODY_GEN_FAILED or not isinstance(val, (dict, list)):
         return None
-    return val
+    sanitized = _sanitize_strategy_body(val, schema, root_doc, bundled=bundled)
+    if not isinstance(sanitized, (dict, list)):
+        return None
+    return sanitized
 
 
 def _resolve_sanitize_object_shape(
@@ -1397,6 +3782,7 @@ def _sanitize_strategy_body(
     root_doc: Optional[dict[str, Any]],
     *,
     bundled: Optional[dict[str, Any]] = None,
+    sensitive: bool = False,
     _depth: int = 0,
     _seen_refs: Optional[frozenset[str]] = None,
     max_depth: int = 12,
@@ -1417,18 +3803,93 @@ def _sanitize_strategy_body(
             _seen_refs=_seen_refs,
             body_keys={str(k) for k in body.keys()},
         )
+        resolved_schema: Optional[dict[str, Any]] = None
+        if isinstance(schema, dict) and not is_ambiguous:
+            cand_res, _, cand_seen = _resolve_local_ref(
+                schema,
+                root_doc,
+                bundled=bundled,
+                _seen=set(_seen_refs or ()),
+            )
+            if (
+                isinstance(cand_res, dict)
+                and not isinstance(cand_res.get("$ref"), str)
+                and not (isinstance(cand_res.get("oneOf"), list) and cand_res["oneOf"])
+                and not (isinstance(cand_res.get("anyOf"), list) and cand_res["anyOf"])
+            ):
+                resolved_schema = cand_res
+                next_seen = frozenset(cand_seen)
+
+        add_props_spec: Any = True
+        prop_names_spec: Any = None
+        min_props = 0
+        max_props: Optional[int] = None
+        if resolved_schema is not None:
+            bounds_ok, min_props, max_props = _extract_object_bounds(resolved_schema)
+            if not bounds_ok:
+                return None
+            if "additionalProperties" in resolved_schema:
+                raw_add = resolved_schema["additionalProperties"]
+                if not isinstance(raw_add, (bool, dict)):
+                    return None
+                add_props_spec = raw_add
+            if "propertyNames" in resolved_schema:
+                raw_pn = resolved_schema["propertyNames"]
+                if not isinstance(raw_pn, (bool, dict)):
+                    return None
+                prop_names_spec = raw_pn
 
         sanitized: dict[str, Any] = {}
         for raw_key, val in body.items():
             key = str(raw_key)
-            if _is_sensitive_privilege_field(key):
-                prop_schema = obj_props.get(key)
-                if isinstance(prop_schema, dict):
+            if (
+                prop_names_spec is not None
+                and not _is_valid_property_name(
+                    key,
+                    prop_names_spec,
+                    root_doc,
+                    bundled=active_bundled,
+                    _seen_refs=next_seen,
+                )
+            ):
+                if key in req_keys:
+                    return None
+                continue
+
+            has_declared = key in obj_props
+            prop_schema = obj_props.get(key)
+            if has_declared and prop_schema is False:
+                if key in req_keys:
+                    return None
+                continue
+            if (
+                not has_declared
+                and resolved_schema is not None
+                and not is_ambiguous
+                and add_props_spec is False
+            ):
+                if key in req_keys:
+                    return None
+                continue
+
+            is_key_sensitive = sensitive or _is_sensitive_privilege_field(key)
+            effective_schema = (
+                prop_schema
+                if isinstance(prop_schema, dict)
+                else (
+                    add_props_spec
+                    if (not has_declared and isinstance(add_props_spec, dict) and not is_ambiguous)
+                    else None
+                )
+            )
+            if is_key_sensitive:
+                if isinstance(effective_schema, dict):
                     safe_val = _synthesize_schema_value(
-                        prop_schema,
+                        effective_schema,
                         root_doc,
                         bundled=active_bundled,
                         field_name=key,
+                        sensitive=True,
                         _seen_refs=next_seen,
                     )
                     if safe_val is _BODY_GEN_FAILED:
@@ -1457,6 +3918,7 @@ def _sanitize_strategy_body(
                             None,
                             root_doc,
                             bundled=active_bundled,
+                            sensitive=True,
                             _depth=_depth + 1,
                             _seen_refs=None,
                             max_depth=max_depth,
@@ -1471,7 +3933,7 @@ def _sanitize_strategy_body(
                     else:
                         sanitized[key] = copy.deepcopy(val)
             elif isinstance(val, (Mapping, list)):
-                child_schema = obj_props.get(key)
+                child_schema = effective_schema
                 # Reset _seen_refs at data container boundary so recursive schemas (e.g. Node -> children -> Node)
                 # preserve schema context on child nodes while _depth bounds recursion.
                 cleaned_child = _sanitize_strategy_body(
@@ -1479,6 +3941,7 @@ def _sanitize_strategy_body(
                     child_schema,
                     root_doc,
                     bundled=active_bundled,
+                    sensitive=False,
                     _depth=_depth + 1,
                     _seen_refs=None,
                     max_depth=max_depth,
@@ -1488,6 +3951,56 @@ def _sanitize_strategy_body(
                 sanitized[key] = cleaned_child
             else:
                 sanitized[key] = copy.deepcopy(val)
+
+        if resolved_schema is not None and not is_ambiguous:
+            def _fallback_object() -> Any:
+                if min_props > _MAX_OBJECT_MIN_PROPERTIES:
+                    return None
+                fb = _synthesize_schema_value(
+                    schema,
+                    root_doc,
+                    bundled=bundled,
+                    field_name="",
+                    sensitive=sensitive,
+                    _depth=0,
+                    _seen_refs=_seen_refs,
+                )
+                if fb is _BODY_GEN_FAILED or not isinstance(fb, dict):
+                    return None
+                return fb
+
+            if not req_keys.issubset(sanitized.keys()):
+                return _fallback_object()
+
+            if "enum" in resolved_schema:
+                enum_vals = resolved_schema["enum"]
+                if not isinstance(enum_vals, list) or not enum_vals:
+                    return None
+                san_key = _json_schema_canonical_key(sanitized)
+                if not any(_json_schema_canonical_key(v) == san_key for v in enum_vals):
+                    return _fallback_object()
+
+            if max_props is not None and len(sanitized) > max_props:
+                return _fallback_object()
+
+            if len(sanitized) < min_props:
+                if min_props > _MAX_OBJECT_MIN_PROPERTIES:
+                    return None
+                if not _fill_object_to_min_properties(
+                    sanitized,
+                    obj_props,
+                    min_props,
+                    max_props,
+                    root_doc,
+                    bundled=active_bundled,
+                    additional_properties=add_props_spec,
+                    prop_names_schema=prop_names_spec,
+                    sensitive=sensitive,
+                    _depth=0,
+                    _seen_refs=next_seen,
+                ):
+                    return _fallback_object()
+
         return sanitized
 
     if isinstance(body, list):
@@ -1495,30 +4008,89 @@ def _sanitize_strategy_body(
             return None
 
         items_schema: Optional[dict[str, Any]] = None
+        prefix_schemas: Optional[list[Any]] = None
+        extra_item_spec: Any = None
+        require_unique = False
+        min_items = 0
+        max_items: Optional[int] = None
+        resolved_array_schema: Optional[dict[str, Any]] = None
         active_bundled = bundled
         if isinstance(schema, dict):
             ancestor_refs = set(_seen_refs or ())
             ref = schema.get("$ref")
-            if not (isinstance(ref, str) and ref in ancestor_refs):
-                resolved, active_bundled, _ = _resolve_local_ref(
-                    schema,
-                    root_doc,
-                    bundled=bundled,
-                    _seen=ancestor_refs,
-                )
-                if isinstance(resolved, dict) and not isinstance(resolved.get("$ref"), str):
-                    raw_items = resolved.get("items")
-                    if isinstance(raw_items, dict):
-                        items_schema = raw_items
+            if isinstance(ref, str) and ref in ancestor_refs:
+                return None
+            resolved, active_bundled, _ = _resolve_local_ref(
+                schema,
+                root_doc,
+                bundled=bundled,
+                _seen=ancestor_refs,
+            )
+            if not isinstance(resolved, dict) or isinstance(resolved.get("$ref"), str):
+                return None
+            resolved_array_schema = resolved
+            raw_type = resolved.get("type")
+            if isinstance(raw_type, list):
+                if "array" not in {str(t).strip().lower() for t in raw_type}:
+                    return None
+            elif raw_type is not None:
+                if str(raw_type).strip().lower() != "array":
+                    return None
+            if any(k in resolved for k in ("contains", "minContains", "maxContains")):
+                return None
+            raw_min = resolved.get("minItems")
+            if raw_min is not None:
+                if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 0:
+                    return None
+                min_items = raw_min
+            raw_max = resolved.get("maxItems")
+            if raw_max is not None:
+                if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+                    return None
+                max_items = raw_max
+            if max_items is not None and min_items > max_items:
+                return None
+            raw_unique = resolved.get("uniqueItems")
+            if raw_unique is not None and not isinstance(raw_unique, bool):
+                return None
+            require_unique = bool(raw_unique)
+            shape_ok, resolved_prefix, resolved_extra = _resolve_array_tuple_shape(
+                resolved, root_doc
+            )
+            if not shape_ok:
+                return None
+            prefix_schemas = resolved_prefix
+            extra_item_spec = resolved_extra
+            if isinstance(resolved_extra, dict):
+                items_schema = resolved_extra
 
         sanitized_list: list[Any] = []
-        for elem in body:
+        for idx, elem in enumerate(body):
+            if prefix_schemas is not None and idx < len(prefix_schemas):
+                elem_spec = prefix_schemas[idx]
+            else:
+                elem_spec = extra_item_spec
+            if elem_spec is False:
+                return None
+            elem_schema = elem_spec if isinstance(elem_spec, dict) else None
             if isinstance(elem, (Mapping, list)):
+                if isinstance(elem, Mapping) and isinstance(elem_schema, dict):
+                    res_elem, _, _ = _resolve_local_ref(elem_schema, root_doc, bundled=active_bundled)
+                    if not isinstance(res_elem, dict) or isinstance(res_elem.get("$ref"), str):
+                        return None
+                    elem_raw_type = res_elem.get("type")
+                    if isinstance(elem_raw_type, list):
+                        if "object" not in {str(t).strip().lower() for t in elem_raw_type}:
+                            return None
+                    elif elem_raw_type is not None:
+                        if str(elem_raw_type).strip().lower() != "object":
+                            return None
                 cleaned_elem = _sanitize_strategy_body(
                     elem,
-                    items_schema,
+                    elem_schema,
                     root_doc,
                     bundled=active_bundled,
+                    sensitive=sensitive,
                     _depth=_depth + 1,
                     _seen_refs=None,
                     max_depth=max_depth,
@@ -1527,7 +4099,59 @@ def _sanitize_strategy_body(
                     return None
                 sanitized_list.append(cleaned_elem)
             else:
-                sanitized_list.append(copy.deepcopy(elem))
+                if sensitive:
+                    if isinstance(elem_schema, dict):
+                        final_elem = _synthesize_schema_value(
+                            elem_schema,
+                            root_doc,
+                            bundled=active_bundled,
+                            field_name="",
+                            sensitive=True,
+                            _depth=_depth + 1,
+                        )
+                        if final_elem is _BODY_GEN_FAILED:
+                            return None
+                    elif isinstance(elem, bool):
+                        final_elem = False
+                    elif isinstance(elem, (int, float)):
+                        return None
+                    elif isinstance(elem, str) and _is_privileged_string_value(elem):
+                        final_elem = "user"
+                    else:
+                        final_elem = copy.deepcopy(elem)
+                else:
+                    final_elem = copy.deepcopy(elem)
+                if isinstance(elem_schema, dict) and not _matches_item_schema(
+                    final_elem,
+                    elem_schema,
+                    root_doc,
+                    bundled=active_bundled,
+                    sensitive=sensitive,
+                    _depth=0,
+                    _seen_refs=None,
+                ):
+                    return None
+                sanitized_list.append(final_elem)
+
+        if len(sanitized_list) < min_items or (max_items is not None and len(sanitized_list) > max_items):
+            return None
+
+        if require_unique:
+            seen_elem_keys: set[Any] = set()
+            for item in sanitized_list:
+                key = _json_schema_canonical_key(item)
+                if key in seen_elem_keys:
+                    return None
+                seen_elem_keys.add(key)
+
+        if resolved_array_schema is not None and "enum" in resolved_array_schema:
+            enum_vals = resolved_array_schema["enum"]
+            if not isinstance(enum_vals, list) or not enum_vals:
+                return None
+            san_key = _json_schema_canonical_key(sanitized_list)
+            if not any(_json_schema_canonical_key(v) == san_key for v in enum_vals):
+                return None
+
         return sanitized_list
 
     return copy.deepcopy(body)
@@ -1590,88 +4214,214 @@ def _default_required_non_auth_params(op, root_doc: Optional[dict[str, Any]]) ->
     return query_defaults, header_defaults
 
 
+def _parse_body_path(target_param: str) -> Optional[list[tuple[str, Any]]]:
+    """Parse a dot/bracket body path (e.g. ``user.email``, ``items[0].name``) into steps."""
+    if not isinstance(target_param, str) or not target_param:
+        return None
+
+    steps: list[tuple[str, Any]] = []
+    n = len(target_param)
+    i = 0
+    while i < n:
+        ch = target_param[i]
+        if ch == "[":
+            close_idx = target_param.find("]", i + 1)
+            if close_idx == -1:
+                return None
+            idx_str = target_param[i + 1 : close_idx]
+            if not idx_str or not idx_str.isascii() or not idx_str.isdigit():
+                return None
+            steps.append(("index", int(idx_str)))
+            i = close_idx + 1
+            if i < n:
+                nxt = target_param[i]
+                if nxt == ".":
+                    i += 1
+                    if i >= n or target_param[i] in (".", "[", "]"):
+                        return None
+                elif nxt != "[":
+                    return None
+        elif ch in (".", "]"):
+            return None
+        else:
+            end = i
+            while end < n and target_param[end] not in (".", "[", "]"):
+                end += 1
+            if end < n and target_param[end] == "]":
+                return None
+            key = target_param[i:end]
+            if not key:
+                return None
+            steps.append(("key", key))
+            if end < n and target_param[end] == ".":
+                i = end + 1
+                if i >= n or target_param[i] in (".", "[", "]"):
+                    return None
+            else:
+                i = end
+
+    return steps or None
+
+
+def _apply_body_mutation(body: Any, target_param: str, payload_value: Any) -> Any:
+    """Return a deep-copied body with *payload_value* applied at *target_param*."""
+    mutated = copy.deepcopy(body)
+
+    if target_param == "":
+        if isinstance(mutated, (str, int, float, bool)):
+            return copy.deepcopy(payload_value)
+        raise ValueError("Empty body target_param cannot mutate non-scalar body")
+
+    steps = _parse_body_path(target_param)
+    if not steps:
+        raise ValueError(f"Invalid body target_param path: '{target_param}'")
+
+    cur = mutated
+    last_idx = len(steps) - 1
+    for idx, (kind, token) in enumerate(steps):
+        is_last = idx == last_idx
+        if kind == "key":
+            if not isinstance(cur, dict):
+                raise ValueError(
+                    f"Cannot apply key '{token}' on non-object container "
+                    f"({type(cur).__name__}) for path '{target_param}'"
+                )
+            if is_last:
+                cur[token] = copy.deepcopy(payload_value)
+                return mutated
+            if token not in cur:
+                raise ValueError(
+                    f"Intermediate key '{token}' not present in body for path '{target_param}'"
+                )
+            cur = cur[token]
+        else:
+            if not isinstance(cur, list):
+                raise ValueError(
+                    f"Cannot apply index [{token}] on non-array container "
+                    f"({type(cur).__name__}) for path '{target_param}'"
+                )
+            if token < 0 or token >= len(cur):
+                raise ValueError(
+                    f"Array index [{token}] out of range (len={len(cur)}) for path '{target_param}'"
+                )
+            if is_last:
+                cur[token] = copy.deepcopy(payload_value)
+                return mutated
+            cur = cur[token]
+
+    return mutated
+
+
+def _resolve_case_media_type(
+    selected_json_entry: Optional[tuple[str, dict[str, Any], Optional[dict[str, Any]]]],
+    baseline_case: Any,
+    *,
+    allow_non_json_baseline: bool = False,
+) -> Optional[str]:
+    if selected_json_entry is not None:
+        return selected_json_entry[0]
+    base_mt = getattr(baseline_case, "media_type", None) if baseline_case is not None else None
+    if isinstance(base_mt, str) and base_mt.strip():
+        if allow_non_json_baseline or _is_supported_mass_assignment_media_type(base_mt):
+            return base_mt
+    return None
+
+
 def build_case(schema, op, payload: Payload, baseline_case=None):
     kwargs: dict[str, Any] = {"operation": op, "method": op.method, "path": op.path}
     loc = _normalize_location(payload.param_location)
     root_doc, body_entries, selected_json_entry = _select_json_body_entry(op)
 
+    default_pp = _default_path_parameters(op)
+    base_pp = _baseline_component(baseline_case, "path_parameters")
+    if isinstance(base_pp, dict):
+        default_pp.update({k: v for k, v in base_pp.items() if v not in (None, "")})
     if loc == "path":
-        values = _default_path_parameters(op)
-        base_pp = _baseline_component(baseline_case, "path_parameters")
-        if isinstance(base_pp, dict):
-            values.update({k: v for k, v in base_pp.items() if v not in (None, "")})
-        values[payload.target_param] = payload.payload_value
-        kwargs["path_parameters"] = values
-    else:
-        default_pp = _default_path_parameters(op)
-        base_pp = _baseline_component(baseline_case, "path_parameters")
-        if isinstance(base_pp, dict):
-            default_pp.update({k: v for k, v in base_pp.items() if v not in (None, "")})
-        if default_pp:
-            kwargs["path_parameters"] = default_pp
+        default_pp[payload.target_param] = payload.payload_value
+    if default_pp:
+        kwargs["path_parameters"] = default_pp
 
-        base_query = _baseline_component(baseline_case, "query")
-        base_headers = _baseline_component(baseline_case, "headers")
-        base_cookies = _baseline_component(baseline_case, "cookies")
-        if isinstance(base_query, dict) and base_query:
-            kwargs["query"] = base_query
-        if isinstance(base_headers, dict) and base_headers:
-            kwargs["headers"] = base_headers
-        if isinstance(base_cookies, dict) and base_cookies:
-            kwargs["cookies"] = base_cookies
+    base_query = _baseline_component(baseline_case, "query")
+    base_headers = _baseline_component(baseline_case, "headers")
+    base_cookies = _baseline_component(baseline_case, "cookies")
+    base_body = _baseline_component(baseline_case, "body")
 
-        if loc == "query":
-            values = base_query if isinstance(base_query, dict) else {}
-            values[payload.target_param] = payload.payload_value
-            kwargs["query"] = values
-        elif loc in ("header", "headers"):
-            values = base_headers if isinstance(base_headers, dict) else {}
-            values[payload.target_param] = str(payload.payload_value)
-            kwargs["headers"] = values
-        elif loc == "body":
-            if body_entries and selected_json_entry is None:
-                raise ValueError(
-                    f"No supported JSON media type declared for body payload on {op.method} {op.path}"
-                )
-
-            values = _baseline_component(baseline_case, "body")
-            if not isinstance(values, dict):
-                if selected_json_entry is not None:
-                    op_raw = _extract_operation_dict(op)
-                    _, body_schema, bundled = selected_json_entry
-                    body_required = _is_request_body_required(
-                        op, op_raw, root_doc, body_schema, bundled=bundled
-                    )
-                    synthesized = _build_safe_json_body_sample(body_schema, root_doc, bundled=bundled)
-                    if synthesized is None:
-                        if body_required or not _is_explicit_non_object_schema(
-                            body_schema, root_doc, bundled=bundled
-                        ):
-                            raise ValueError(
-                                f"Cannot build body attack case for {op.method} {op.path}: "
-                                "valid baseline body could not be synthesized"
-                            )
-                        values = {}
-                    else:
-                        values = synthesized
-                else:
-                    values = {}
-
-            values[payload.target_param] = payload.payload_value
-            kwargs["body"] = values
-
-            if selected_json_entry is not None:
-                kwargs["media_type"] = selected_json_entry[0]
+    if baseline_case is None:
+        req_query, req_headers = _default_required_non_auth_params(op, root_doc)
+        if req_query:
+            if isinstance(base_query, dict):
+                for k, v in req_query.items():
+                    base_query.setdefault(k, v)
             else:
-                base_mt = getattr(baseline_case, "media_type", None) if baseline_case is not None else None
-                if isinstance(base_mt, str) and _is_supported_mass_assignment_media_type(base_mt):
-                    kwargs["media_type"] = base_mt
-        elif loc in ("cookie", "cookies"):
-            values = base_cookies if isinstance(base_cookies, dict) else {}
-            values[payload.target_param] = str(payload.payload_value)
-            kwargs["cookies"] = values
-        else:
-            raise ValueError(f"Unsupported param_location: {payload.param_location}")
+                base_query = dict(req_query)
+        if req_headers:
+            if isinstance(base_headers, dict):
+                existing_lower = {k.lower() for k in base_headers}
+                for k, v in req_headers.items():
+                    if k.lower() not in existing_lower:
+                        base_headers[k] = v
+            else:
+                base_headers = dict(req_headers)
+
+    if isinstance(base_query, dict) and base_query:
+        kwargs["query"] = base_query
+    if isinstance(base_headers, dict) and base_headers:
+        kwargs["headers"] = base_headers
+    if isinstance(base_cookies, dict) and base_cookies:
+        kwargs["cookies"] = base_cookies
+
+    if loc == "path":
+        pass
+    elif loc == "query":
+        values = base_query if isinstance(base_query, dict) else {}
+        values[payload.target_param] = payload.payload_value
+        kwargs["query"] = values
+    elif loc in ("header", "headers"):
+        values = base_headers if isinstance(base_headers, dict) else {}
+        for existing_k in [k for k in values if k.lower() == payload.target_param.lower()]:
+            values.pop(existing_k, None)
+        values[payload.target_param] = str(payload.payload_value)
+        kwargs["headers"] = values
+    elif loc == "body":
+        if body_entries and selected_json_entry is None:
+            raise ValueError(
+                f"No supported JSON media type declared for body payload on {op.method} {op.path}"
+            )
+
+        values = base_body
+        if values is None:
+            if selected_json_entry is not None:
+                _, body_schema, bundled = selected_json_entry
+                synthesized = _synthesize_schema_value(
+                    body_schema, root_doc, bundled=bundled, field_name="", _depth=0
+                )
+                if synthesized is _BODY_GEN_FAILED or synthesized is None:
+                    raise ValueError(
+                        f"Cannot build body attack case for {op.method} {op.path}: "
+                        "valid baseline body could not be synthesized"
+                    )
+                values = synthesized
+            else:
+                values = {}
+
+        kwargs["body"] = _apply_body_mutation(values, payload.target_param, payload.payload_value)
+        media_type = _resolve_case_media_type(selected_json_entry, baseline_case)
+        if media_type is not None:
+            kwargs["media_type"] = media_type
+    elif loc in ("cookie", "cookies"):
+        values = base_cookies if isinstance(base_cookies, dict) else {}
+        values[payload.target_param] = str(payload.payload_value)
+        kwargs["cookies"] = values
+    else:
+        raise ValueError(f"Unsupported param_location: {payload.param_location}")
+
+    if loc != "body" and base_body is not None:
+        kwargs["body"] = base_body
+        media_type = _resolve_case_media_type(
+            selected_json_entry, baseline_case, allow_non_json_baseline=True
+        )
+        if media_type is not None:
+            kwargs["media_type"] = media_type
 
     try:
         return schema.make_case(**kwargs)
@@ -1736,7 +4486,7 @@ def build_baseline_case(schema, op):
         sanitized_body = base_body
         body_changed = False
 
-        if isinstance(base_body, dict) and selected_json_entry is not None:
+        if isinstance(base_body, (dict, list)) and selected_json_entry is not None:
             _, body_schema, bundled = selected_json_entry
             sanitized_body = _sanitize_strategy_body(base_body, body_schema, root_doc, bundled=bundled)
             if sanitized_body is None:

@@ -314,6 +314,7 @@ def test_cli_main_supports_proxy_and_postman():
             postman="./my_collection.json",
             proxy="http://127.0.0.1:8080",
             insecure=True,
+            http_version="http1",
         )
 
 

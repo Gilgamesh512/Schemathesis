@@ -120,6 +120,7 @@ def test_cli_main_with_url_dispatches_directly():
             payloads=None,
             target_id=None,
             name=None,
+            http_version="http1",
         )
 
 

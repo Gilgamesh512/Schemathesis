@@ -98,12 +98,24 @@ class ConcurrencyFuzzer:
                 data=data,
                 timeout=self.timeout,
             )
+        except httpx.HTTPError as exc:
             elapsed_ms = (time.perf_counter() - t_start) * 1000
+            return req_id, 0, round(elapsed_ms, 2), f"Connection error ({type(exc).__name__}): {exc}", {}
+
+        elapsed_ms = (time.perf_counter() - t_start) * 1000
+        try:
+            from core.http_client import observe_response_protocol
+            _protocol_obs = observe_response_protocol(
+                resp,
+                requested_version="auto" if self.http2 else "http1",
+                target=url,
+                module="concurrency",
+                operation_id=f"{method} {url}#req-{req_id}",
+            )
             body_preview = resp.text[:500] if resp.text else ""
             return req_id, resp.status_code, round(elapsed_ms, 2), body_preview, dict(resp.headers)
         except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t_start) * 1000
-            return req_id, 0, round(elapsed_ms, 2), f"Connection error: {exc}", {}
+            return req_id, resp.status_code, round(elapsed_ms, 2), f"Response processing error ({type(exc).__name__}): {exc}", {}
 
     async def execute_burst(
         self,
@@ -119,20 +131,19 @@ class ConcurrencyFuzzer:
         full_url = f"{base_url.rstrip('/')}{clean_ep}"
         req_headers = dict(headers or {})
 
+        from core.http_client import HttpTransportConfig, create_async_client
+
         # Attempt HTTP/2 for multiplexed single-connection delivery, fallback to HTTP/1.1
-        client_kwargs: dict[str, Any] = {"verify": self.verify_ssl}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
-        if self.http2:
-            try:
-                import h2  # noqa: F401
-                client_kwargs["http2"] = True
-            except ImportError:
-                client_kwargs["http2"] = False
+        transport_cfg = HttpTransportConfig(
+            http_version="auto" if self.http2 else "http1",
+            timeout=self.timeout,
+            proxy=self.proxy,
+            verify_ssl=self.verify_ssl,
+        )
 
         barrier = asyncio.Event()
 
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async with create_async_client(transport_cfg) as client:
             tasks = [
                 self._send_synchronized_request(
                     client=client,

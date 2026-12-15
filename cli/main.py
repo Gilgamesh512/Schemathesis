@@ -564,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", default=None, help="Display name for dynamic target")
     parser.add_argument("--proxy", default=None, help="Upstream HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
     parser.add_argument("--insecure", "-k", action="store_true", help="Disable SSL certificate verification")
+    parser.add_argument("--http-version", choices=["http1", "http2", "auto"], default="http1", help="HTTP protocol version (default: http1)")
     parser.add_argument("--verify-tokens", action="store_true", help="Audit protected endpoints for RFC 7519 Broken Authentication")
     parser.add_argument("--verify-callbacks", action="store_true", help="Audit endpoints for loopback/SSRF callback vulnerabilities")
     parser.add_argument("--callback-url", default=None, help="External canary callback URL for OOB SSRF detection")
@@ -637,6 +638,8 @@ def main(argv: list[str] | None = None) -> int:
             kwargs["proxy"] = args.proxy
         if args.insecure:
             kwargs["insecure"] = args.insecure
+        if getattr(args, "http_version", None):
+            kwargs["http_version"] = args.http_version
         if args.verify_tokens:
             kwargs["verify_tokens"] = args.verify_tokens
         if args.verify_callbacks:

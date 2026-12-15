@@ -67,12 +67,47 @@ class RequestScheduler:
             self._last_global = timestamp
             self._last_target[target_key] = timestamp
 
-    async def request(self, target: str, operation, role: str = "default", proxy_url: Optional[str] = None):
+    _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+    @classmethod
+    def _is_retry_allowed(
+        cls,
+        method: Optional[str] = None,
+        idempotent: Optional[bool] = None,
+        operation_type: Optional[str] = None,
+    ) -> bool:
+        """Conservative retry policy: only safe methods or explicit idempotent opt-in."""
+        if operation_type and operation_type.strip().lower() == "mutation":
+            return idempotent is True
+        if method is None:
+            return idempotent is not False
+        m = method.strip().upper()
+        if m in cls._SAFE_METHODS:
+            return idempotent is not False
+        return idempotent is True
+
+    async def request(
+        self,
+        target: str,
+        operation,
+        role: str = "default",
+        proxy_url: Optional[str] = None,
+        *,
+        method: Optional[str] = None,
+        idempotent: Optional[bool] = None,
+        operation_type: Optional[str] = None,
+    ):
         target_key = target.lower()
         if self.circuit_tripped.get(target_key, False):
             raise CircuitBreakerTrippedError(
                 f"Target '{target}' is currently HALTED: Circuit Breaker was tripped due to target instability."
             )
+
+        allow_retry = self._is_retry_allowed(
+            method=method,
+            idempotent=idempotent,
+            operation_type=operation_type,
+        )
 
         async with self.sem:
             response = None
@@ -115,7 +150,7 @@ class RequestScheduler:
                 # Reactive Session Refresh on 401/403
                 if status in (401, 403) and self.session_keeper is not None and attempt < self.max_retries:
                     refreshed, _ = await self.session_keeper.handle_response(status, role=role)
-                    if refreshed:
+                    if refreshed and allow_retry:
                         continue
 
                 # Proxy Rotator notification on Throttled / Blocked
@@ -131,13 +166,13 @@ class RequestScheduler:
                         or "network" in type(last_exc).__name__.lower()
                         or "protocol" in type(last_exc).__name__.lower()
                     )
-                    if not is_transient or attempt >= self.max_retries:
+                    if not allow_retry or not is_transient or attempt >= self.max_retries:
                         raise last_exc
                     await asyncio.sleep(min((2 ** attempt) * 0.5 + random.uniform(0.05, 0.25), 5.0))
                     continue
 
                 is_throttled = status in (429, 503)
-                if not is_throttled or attempt >= self.max_retries:
+                if not allow_retry or not is_throttled or attempt >= self.max_retries:
                     return response
 
                 retry_after = getattr(response, "headers", {}).get("Retry-After")

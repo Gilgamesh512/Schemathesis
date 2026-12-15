@@ -87,16 +87,21 @@ class ApiDiscoveryEngine:
         self.headers = headers or {}
 
     def _client(self) -> httpx.Client:
-        return httpx.Client(
-            proxy=self.proxy,
-            verify=not self.insecure,
-            timeout=self.timeout,
-            follow_redirects=True,
-            headers={
-                "User-Agent": "Schemathesis-AutoDiscovery/2.0",
-                "Accept": "application/json, application/yaml, text/yaml, */*",
-                **self.headers,
-            },
+        from core.http_client import HttpTransportConfig, create_sync_client
+
+        return create_sync_client(
+            HttpTransportConfig(
+                http_version=getattr(self, "http_version", "http1"),
+                timeout=self.timeout,
+                proxy=self.proxy,
+                verify_ssl=not self.insecure,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": "Schemathesis-AutoDiscovery/2.0",
+                    "Accept": "application/json, application/yaml, text/yaml, */*",
+                    **self.headers,
+                },
+            )
         )
 
     def discover(self, base_url: str) -> DiscoveryResult:

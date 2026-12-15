@@ -15,8 +15,16 @@ from .schema_converter import convert_any_to_openapi
 class SchemaManager:
     MAX_SCHEMA_BYTES = 10 * 1024 * 1024
 
-    def __init__(self, root: str | Path | None = None):
+    def __init__(
+        self,
+        root: str | Path | None = None,
+        *,
+        proxy: str | None = None,
+        verify_ssl: bool = True,
+    ):
         self.paths = ProjectPaths.from_root(root)
+        self.proxy = proxy
+        self.verify_ssl = verify_ssl
 
     def resolve_local_schema(self, value: str | Path, *, allow_outside: bool = False) -> Path:
         resolved = self.paths.resolve(value, allow_outside=allow_outside)
@@ -32,6 +40,9 @@ class SchemaManager:
         *,
         allow_remote: bool = False,
         allow_outside: bool = False,
+        http_version: str = "http1",
+        proxy: str | None = None,
+        verify_ssl: bool | None = None,
     ) -> dict[str, Any]:
         if isinstance(schema_source, Path):
             return self.load_local(schema_source, allow_outside=allow_outside)
@@ -39,7 +50,16 @@ class SchemaManager:
         if scheme in {"http", "https"}:
             if not allow_remote:
                 raise ValueError("Remote schema loading is disabled")
-            return self.load_remote(str(schema_source))
+            extra_kwargs: dict[str, Any] = {}
+            if proxy is not None:
+                extra_kwargs["proxy"] = proxy
+            if verify_ssl is not None:
+                extra_kwargs["verify_ssl"] = verify_ssl
+            return self.load_remote(
+                str(schema_source),
+                http_version=http_version,
+                **extra_kwargs,
+            )
         if "://" in str(schema_source):
             raise ValueError(f"Unsupported schema URL scheme: {scheme}")
         return self.load_local(str(schema_source), allow_outside=allow_outside)
@@ -61,16 +81,33 @@ class SchemaManager:
         converted, _ = convert_any_to_openapi(payload)
         return converted
 
-    def load_remote(self, url: str) -> dict[str, Any]:
+    def load_remote(
+        self,
+        url: str,
+        http_version: str = "http1",
+        *,
+        proxy: str | None = None,
+        verify_ssl: bool | None = None,
+    ) -> dict[str, Any]:
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError(f"Invalid remote schema URL: {url}")
         if parsed.username or parsed.password:
             raise ValueError("Credentials must not be embedded in a schema URL")
-        with httpx.Client(
-            timeout=20,
-            follow_redirects=False,
-            headers={"Accept": "application/json, application/yaml, text/yaml"},
+        from core.http_client import HttpTransportConfig, create_sync_client
+
+        effective_proxy = self.proxy if proxy is None else proxy
+        effective_verify = self.verify_ssl if verify_ssl is None else verify_ssl
+
+        with create_sync_client(
+            HttpTransportConfig(
+                http_version=http_version,
+                timeout=20,
+                proxy=effective_proxy,
+                verify_ssl=effective_verify,
+                follow_redirects=False,
+                headers={"Accept": "application/json, application/yaml, text/yaml"},
+            )
         ) as client:
             response = client.get(url)
             response.raise_for_status()

@@ -146,6 +146,7 @@ class StepExecutionResult(BaseModel):
     error_message: Optional[str] = None
     response_body: Any = None
     finding: Optional[Finding] = None
+    protocol_observation: Optional[dict[str, Any]] = None
 
 
 class WorkflowExecutionReport(BaseModel):
@@ -230,7 +231,32 @@ class WorkflowRunner:
 
         try:
             response = await client.request(**req_kwargs)
+        except httpx.HTTPError as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            return StepExecutionResult(
+                step_name=step.name,
+                method=step.method.upper(),
+                url=full_url,
+                status_code=None,
+                elapsed_ms=elapsed_ms,
+                success=False,
+                extracted={},
+                error_message=f"Request failed ({type(exc).__name__}): {exc}",
+                response_body=None,
+                finding=None,
+            )
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        _protocol_obs = None
+        try:
+            from core.http_client import observe_response_protocol
+            _protocol_obs = observe_response_protocol(
+                response,
+                requested_version=getattr(self, "http_version", "http1"),
+                target=full_url,
+                module="workflow",
+                operation_id=step.name,
+            )
 
             resp_json = None
             try:
@@ -313,21 +339,22 @@ class WorkflowRunner:
                 error_message=error_message,
                 response_body=resp_json if resp_json is not None else response.text[:200],
                 finding=finding,
+                protocol_observation=_protocol_obs,
             )
 
         except Exception as exc:
-            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
             return StepExecutionResult(
                 step_name=step.name,
                 method=step.method.upper(),
                 url=full_url,
-                status_code=None,
+                status_code=response.status_code,
                 elapsed_ms=elapsed_ms,
                 success=False,
-                extracted={},
-                error_message=f"Request failed: {exc}",
+                extracted=extracted_vars,
+                error_message=f"Response processing error ({type(exc).__name__}): {exc}",
                 response_body=None,
                 finding=None,
+                protocol_observation=_protocol_obs,
             )
 
     async def run(
@@ -347,18 +374,21 @@ class WorkflowRunner:
                 f"Workflow '{workflow.name}' has no base_url configured and runner has no default base_url"
             )
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
-        if self.insecure:
-            client_kwargs["verify"] = False
+        from core.http_client import HttpTransportConfig, create_async_client
+
+        transport_cfg = HttpTransportConfig(
+            http_version=getattr(self, "http_version", "http1"),
+            timeout=self.timeout,
+            proxy=self.proxy,
+            verify_ssl=not self.insecure,
+        )
 
         results: list[StepExecutionResult] = []
         teardown_results: list[StepExecutionResult] = []
         findings: list[Finding] = []
         overall_success = True
 
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async with create_async_client(transport_cfg) as client:
             try:
                 for step in workflow.steps:
                     res = await self.execute_step(client, step, context, effective_base_url, actual_run_id)

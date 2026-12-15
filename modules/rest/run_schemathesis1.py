@@ -5606,7 +5606,11 @@ async def fire_case(client: "httpx.AsyncClient", case, base_url: str, headers: d
         kwargs["headers"] = {}
     if not kwargs.get("cookies"):  # httpx warns on empty cookies={}
         kwargs.pop("cookies", None)
-    return await client.request(**kwargs)
+    resp = await client.request(**kwargs)
+    from core.http_client import observe_response_protocol
+    op_id = f"{getattr(case, 'method', '')} {getattr(case, 'path', '')}".strip() or None
+    observe_response_protocol(resp, target=str(kwargs.get("url", base_url)), module="rest", operation_id=op_id)
+    return resp
 
 
 _FATAL_PROGRAMMING_ERRORS = (
@@ -6300,7 +6304,8 @@ async def run_all(prepared: list[PreparedCase], headers: dict,
                    auth_manager: Optional[Any] = None,
                    cleanup_tracker: Optional[CleanupTracker] = None,
                    execution_errors: Optional[list[dict[str, Any]]] = None,
-                   skip_from_state: bool = False) -> list[Finding]:
+                   skip_from_state: bool = False,
+                   http_version: str = "http1") -> list[Finding]:
     groups: dict[str, list[PreparedCase]] = {}
     for pc in prepared:
         groups.setdefault(pc.fingerprint, []).append(pc)
@@ -6316,31 +6321,50 @@ async def run_all(prepared: list[PreparedCase], headers: dict,
         proxy_rotator=proxy_rotator,
         session_keeper=session_keeper,
     )
-    client_kwargs: dict[str, Any] = {"timeout": 20.0}
+    from core.http_client import (
+        HttpTransportConfig,
+        create_async_client,
+        protocol_collection_scope,
+        save_scan_protocol_metadata,
+    )
+
     proxy_url = proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("ALL_PROXY")
     if not proxy_url and proxy_rotator is not None and proxy_rotator.has_proxies:
         proxy_url = await proxy_rotator.get_next_proxy()
-    if proxy_url:
-        client_kwargs["proxy"] = proxy_url
-    if insecure or os.environ.get("PYTHONHTTPSVERIFY") == "0":
-        client_kwargs["verify"] = False
-    if auth_manager is not None and auth_manager.get_httpx_cert() is not None:
-        client_kwargs["cert"] = auth_manager.get_httpx_cert()
+    transport_cfg = HttpTransportConfig(
+        http_version=http_version,
+        timeout=20.0,
+        proxy=proxy_url,
+        verify_ssl=not (insecure or os.environ.get("PYTHONHTTPSVERIFY") == "0"),
+        cert=auth_manager.get_httpx_cert() if auth_manager is not None else None,
+    )
 
     fp_list = list(groups.keys())
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        tasks = [
-            process_fingerprint_group(
-                client, scheduler, fp, groups[fp], merged_headers,
-                rules, state, rate_limit_ms / 1000,
-                user2_headers=user2_headers,
-                cleanup_tracker=cleanup_tracker,
-                execution_errors=execution_errors,
-                skip_from_state=skip_from_state,
-            )
-            for fp in fp_list
-        ]
-        grouped_results = await asyncio.gather(*tasks, return_exceptions=True)
+    with protocol_collection_scope() as protocol_collector:
+        try:
+            async with create_async_client(transport_cfg) as client:
+                tasks = [
+                    process_fingerprint_group(
+                        client, scheduler, fp, groups[fp], merged_headers,
+                        rules, state, rate_limit_ms / 1000,
+                        user2_headers=user2_headers,
+                        cleanup_tracker=cleanup_tracker,
+                        execution_errors=execution_errors,
+                        skip_from_state=skip_from_state,
+                    )
+                    for fp in fp_list
+                ]
+                grouped_results = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            if protocol_collector:
+                import uuid
+                rest_scan_id = STATE_RUN_ID.get() or f"rest-{uuid.uuid4().hex[:8]}"
+                save_scan_protocol_metadata(
+                    state.path.parent,
+                    protocol_collector,
+                    scan_id=rest_scan_id,
+                    prefix="rest",
+                )
 
     all_findings: list[Finding] = []
     fatal_error: Optional[BaseException] = None
@@ -6456,6 +6480,7 @@ def execute_rest_scan(
             cleanup_tracker=tracker,
             execution_errors=execution_errors,
             skip_from_state=resume_state,
+            http_version=http_version,
         ))
         total_probes_fired = sum(max(f.observation_count, 1) for f in findings)
         total_findings_emitted = len(findings)
@@ -6575,6 +6600,7 @@ def main(argv: Optional[list[str]] = None):
     )
     ap.add_argument("--proxy", default=None, help="Upstream HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
     ap.add_argument("--insecure", "-k", action="store_true", help="Disable SSL certificate verification")
+    ap.add_argument("--http-version", choices=["http1", "http2", "auto"], default="http1", help="HTTP protocol version (default: http1)")
     ap.add_argument(
         "--resume",
         action="store_true",

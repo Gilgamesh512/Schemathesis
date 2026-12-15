@@ -111,6 +111,7 @@ def _parser() -> argparse.ArgumentParser:
     scan_parser.add_argument("--name", default=None, help="Display name for this target")
     scan_parser.add_argument("--proxy", default=None, help="Upstream HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
     scan_parser.add_argument("--insecure", "-k", action="store_true", help="Disable SSL certificate verification")
+    scan_parser.add_argument("--http-version", choices=["http1", "http2", "auto"], default="http1", help="HTTP protocol version (default: http1)")
     scan_parser.add_argument("--save-profile", action="store_true", help="Save target profile to targets/profiles/ for future one-click scans")
     scan_parser.add_argument("--verify-tokens", action="store_true", help="Audit protected endpoints for RFC 7519 Broken Authentication")
     scan_parser.add_argument("--verify-callbacks", action="store_true", help="Audit endpoints for loopback/SSRF callback vulnerabilities")
@@ -280,6 +281,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             scan_args.extend(["--proxy", args.proxy])
         if args.insecure:
             scan_args.append("--insecure")
+        if getattr(args, "http_version", None):
+            scan_args.extend(["--http-version", args.http_version])
         if args.save_profile:
             scan_args.append("--save-profile")
         if args.verify_tokens:

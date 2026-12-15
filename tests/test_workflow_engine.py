@@ -262,11 +262,12 @@ def test_workflow_runner_supports_proxy_and_insecure():
             mock_async_client_cls.return_value.__aenter__.return_value = mock_client_instance
             await runner.run(workflow)
 
-            # Verify proxy and verify=False were passed to httpx
+            # Verify proxy, verify=False, and follow_redirects=False were passed to httpx
             mock_async_client_cls.assert_called_once_with(
                 timeout=20.0,
-                proxy="http://127.0.0.1:8080",
                 verify=False,
+                follow_redirects=False,
+                proxy="http://127.0.0.1:8080",
             )
 
     asyncio.run(run_test())

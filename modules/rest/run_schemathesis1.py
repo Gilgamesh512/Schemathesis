@@ -6418,6 +6418,7 @@ def execute_rest_scan(
     seed_corpus: Optional[Any] = None,
     cleanup_tracker: Optional[CleanupTracker] = None,
     resume_state: bool = False,
+    http_version: str = "http1",
 ) -> list[Finding]:
     """Execute REST fuzzing in-process with shared scheduler, session, and proxy hooks."""
     resolved_rules_path = PROJECT_PATHS.resolve(
